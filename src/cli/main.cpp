@@ -29,6 +29,7 @@
 #include "Bitstream.h"
 #include "DonorHeader.h"
 #include "Exif.h"
+#include "HoleRepair.h"
 #include "ImageDocument.h"
 #include "JpegRepair.h"
 #include "JpegStructure.h"
@@ -294,6 +295,105 @@ int cmdResync(const QStringList &args, qint64 mcu, qint64 byteOffset, const QStr
     return 0;
 }
 
+QString verifyHoles(const holes::Result &r, const QByteArray &original)
+{
+    QString err;
+    const auto v = holes::compare(r, original, &err);
+    if (!v)
+        return QStringLiteral("verify: ") + err;
+    return QStringLiteral("verify: %1 kept MCUs, %2 AC mismatches (%3), DC offset error %4 %5 %6, "
+                          "AC mismatches from %7 to %8, in blocks 0x%9, fill error %10")
+        .arg(v->kept)
+        .arg(v->acMismatches)
+        .arg(v->acMismatches == 0 ? QStringLiteral("EXACT")
+             : v->acMismatches <= 3 ? QStringLiteral("JUNK LEAD")
+                                    : QStringLiteral("MISPLACED"))
+        .arg(v->dcOffsetError[0])
+        .arg(v->dcOffsetError[1])
+        .arg(v->dcOffsetError[2])
+        .arg(v->firstMismatch)
+        .arg(v->lastMismatch)
+        .arg(v->mismatchBlocks, 0, 16)
+        .arg(v->fillError, 0, 'f', 2);
+}
+
+int cmdHoles(const QStringList &args, const QStringList &holeSpecs, const QString &sidecar, bool noFill,
+             const QString &verify, const QString &output, bool json)
+{
+    if (args.isEmpty())
+        return fail(QStringLiteral("holes needs a file"));
+    QByteArray bytes;
+    if (!readAll(args.first(), &bytes))
+        return 1;
+    QVector<holes::Hole> hs;
+    QString err;
+    QString side = sidecar;
+    if (side.isEmpty() && holeSpecs.isEmpty() && QFileInfo::exists(args.first() + QStringLiteral(".holes.json")))
+        side = args.first() + QStringLiteral(".holes.json");
+    if (!side.isEmpty()) {
+        hs = holes::readSidecar(side, &err);
+        if (!err.isEmpty())
+            return fail(err);
+    }
+    for (const QString &spec : holeSpecs) {
+        const QStringList p = spec.split(QLatin1Char(':'));
+        if (p.size() != 2)
+            return fail(QStringLiteral("--hole wants OFFSET:LENGTH, got \"%1\"").arg(spec));
+        hs.append(holes::Hole{p[0].toLongLong(nullptr, 0), p[1].toLongLong(nullptr, 0)});
+    }
+    if (hs.isEmpty())
+        return fail(QStringLiteral("no holes given: --hole OFFSET:LENGTH, --holes FILE, or FILE.holes.json beside it"));
+    const holes::Result r = holes::repair(bytes, hs, !noFill);
+    if (json) {
+        QJsonObject o;
+        o.insert(QStringLiteral("ok"), r.ok());
+        o.insert(QStringLiteral("error"), r.error);
+        QJsonArray holesOut;
+        for (int i = 0; i < r.outcomes.size(); ++i) {
+            const auto &oc = r.outcomes[i];
+            QJsonObject q;
+            q.insert(QStringLiteral("offset"), double(oc.offset));
+            q.insert(QStringLiteral("lostAt"), oc.lostAt);
+            q.insert(QStringLiteral("lost"), oc.lost);
+            q.insert(QStringLiteral("resumed"), oc.resumed);
+            q.insert(QStringLiteral("how"), oc.how);
+            q.insert(QStringLiteral("margin"), oc.margin);
+            q.insert(QStringLiteral("agrees"), oc.agrees);
+            if (i < r.plans.size()) {
+                q.insert(QStringLiteral("cutBits"), double(r.plans[i].cutBits));
+                q.insert(QStringLiteral("skipBits"), r.plans[i].skipBits);
+                q.insert(QStringLiteral("candidates"), r.plans[i].candidates);
+                q.insert(QStringLiteral("swallowed"), r.plans[i].swallowed);
+            }
+            holesOut.append(q);
+        }
+        o.insert(QStringLiteral("holes"), holesOut);
+        o.insert(QStringLiteral("lowConfidence"), r.lowConfidence);
+        o.insert(QStringLiteral("filledMcus"), r.filledMcus);
+        printJson(o);
+    } else {
+        for (const QString &l : r.log)
+            out() << l << '\n';
+        if (!r.ok())
+            out() << "error: " << r.error << '\n';
+    }
+    if (!r.ok())
+        return 1;
+    if (!verify.isEmpty()) {
+        QByteArray orig;
+        if (!readAll(verify, &orig))
+            return 1;
+        out() << verifyHoles(r, orig) << '\n';
+    }
+    if (!output.isEmpty()) {
+        if (!writeAll(output, r.jpeg))
+            return 1;
+        if (!json)
+            out() << "wrote " << output << '\n';
+    }
+    return 0;
+}
+
 int cmdSplice(const QStringList &args, const QString &donorPath, qint64 offset, bool keepOwn,
               const QString &output)
 {
@@ -476,6 +576,9 @@ int main(int argc, char *argv[])
         "  apply <project.mcup>             export the repair a project file holds\n"
         "  resync <file>                    search for the bit/byte edit that resynchronizes a\n"
         "                                   damaged stream (at --mcu, --byte, or the first error)\n"
+        "  holes <file> [--hole OFF:LEN ...]  repair known lost bytes (zero-filled bad sectors): cut,\n"
+        "                                   re-align, re-insert the lost MCUs, DC-correct, fill\n"
+        "                                   (holes from --hole, --holes FILE, or FILE.holes.json)\n"
         "  splice <file|folder> --donor D   transplant a donor header (STOP/Djvu files: data\n"
         "                                   resumes at 150 KiB unless --offset says otherwise)\n"
         "  carve <file> -o <folder>         every complete JPEG inside any file\n"
@@ -493,8 +596,12 @@ int main(int argc, char *argv[])
     QCommandLineOption donorOpt(QStringLiteral("donor"), QStringLiteral("splice: the donor JPEG."), QStringLiteral("file"));
     QCommandLineOption offsetOpt(QStringLiteral("offset"), QStringLiteral("splice: where the damaged data resumes."), QStringLiteral("bytes"));
     QCommandLineOption donorTablesOpt(QStringLiteral("donor-tables"), QStringLiteral("splice: use only the donor's tables, not the file's own surviving ones."));
+    QCommandLineOption holeOpt(QStringLiteral("hole"), QStringLiteral("holes: a lost byte range OFFSET:LENGTH (repeatable)."), QStringLiteral("off:len"));
+    QCommandLineOption holesOpt(QStringLiteral("holes"), QStringLiteral("holes: sidecar JSON {\"holes\": [[off, len], ...]}."), QStringLiteral("file"));
+    QCommandLineOption noFillOpt(QStringLiteral("no-fill"), QStringLiteral("holes: leave the re-inserted MCUs unfilled."));
+    QCommandLineOption verifyOpt(QStringLiteral("verify"), QStringLiteral("holes: test aid, compare the kept MCUs with this intact original."), QStringLiteral("file"));
     QCommandLineOption repeatOpt(QStringLiteral("repeat"), QStringLiteral("bench: runs per stage (default 5)."), QStringLiteral("n"), QStringLiteral("5"));
-    parser.addOptions({jsonOpt, outOpt, csvOpt, reportOpt, mcuOpt, byteOpt, donorOpt, offsetOpt, donorTablesOpt, repeatOpt});
+    parser.addOptions({jsonOpt, outOpt, csvOpt, reportOpt, mcuOpt, byteOpt, donorOpt, offsetOpt, donorTablesOpt, repeatOpt, holeOpt, holesOpt, noFillOpt, verifyOpt});
     parser.process(app);
 
     QStringList args = parser.positionalArguments();
@@ -513,6 +620,8 @@ int main(int argc, char *argv[])
     if (command == QLatin1String("resync"))
         return cmdResync(args, parser.isSet(mcuOpt) ? parser.value(mcuOpt).toLongLong() : -1,
                          parser.isSet(byteOpt) ? parser.value(byteOpt).toLongLong() : -1, output, json);
+    if (command == QLatin1String("holes"))
+        return cmdHoles(args, parser.values(holeOpt), parser.value(holesOpt), parser.isSet(noFillOpt), parser.value(verifyOpt), output, json);
     if (command == QLatin1String("splice"))
         return cmdSplice(args, parser.value(donorOpt),
                          parser.isSet(offsetOpt) ? parser.value(offsetOpt).toLongLong() : -1,

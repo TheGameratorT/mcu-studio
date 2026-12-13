@@ -643,7 +643,7 @@ QByteArray restuff(const Raw &raw, const QByteArray &bytes, qsizetype segStart, 
 }
 
 std::optional<QByteArray> editBits(const QByteArray &jpeg, qint64 bitPos, int del, int ins, int bit,
-                                   QString *error)
+                                   QString *error, int markers = 0, int firstNumber = 0)
 {
     auto l = locate(jpeg, bitPos, error);
     if (!l)
@@ -676,23 +676,40 @@ std::optional<QByteArray> editBits(const QByteArray &jpeg, qint64 bitPos, int de
     }
     for (int i = 0; i < ins; ++i)
         bits.insert(at, quint8(bit & 1));
-    while (bits.size() % 8 != 0)
-        bits.append(1); // an encoder pads a segment's last byte with 1-bits
-
-    QByteArray seg;
-    seg.reserve(bits.size() / 8);
-    for (qsizetype i = 0; i < bits.size(); i += 8) {
-        int v = 0;
-        for (int b = 0; b < 8; ++b)
-            v = (v << 1) | bits[i + b];
-        seg.append(char(v));
-    }
+    // An encoder pads a segment's last byte with 1-bits.
+    const auto pack = [](QVector<quint8> b) {
+        while (b.size() % 8 != 0)
+            b.append(1);
+        QByteArray out;
+        out.reserve(b.size() / 8);
+        for (qsizetype i = 0; i < b.size(); i += 8) {
+            int v = 0;
+            for (int k = 0; k < 8; ++k)
+                v = (v << 1) | b[i + k];
+            out.append(char(v));
+        }
+        return out;
+    };
+    // Restart markers to put at the edit: the segment ends before them and
+    // the rest starts a new one after them, each byte-aligned.
+    const QByteArray head = markers > 0 ? pack(bits.mid(0, at)) : QByteArray();
+    const QByteArray seg = head + pack(markers > 0 ? bits.mid(at) : bits);
     QByteArray rawBytes = raw.bytes;
     rawBytes.replace(segStart, segEnd - segStart, seg);
     const qsizetype shift = seg.size() - (segEnd - segStart);
+    Raw edited = raw;
+    if (markers > 0) {
+        qsizetype i = 0;
+        while (i < edited.rsts.size() && edited.rsts[i].raw <= segStart)
+            ++i;
+        for (qsizetype j = i; j < edited.rsts.size(); ++j)
+            edited.rsts[j].raw += shift;
+        for (int m = 0; m < markers; ++m)
+            edited.rsts.insert(i + m, Rst{segStart + head.size(), (firstNumber + m) & 7});
+    }
 
     QByteArray out = jpeg.left(l->scan.dataStart);
-    out += restuff(raw, rawBytes, segStart, shift);
+    out += markers > 0 ? restuff(edited, rawBytes, -1, 0) : restuff(raw, rawBytes, segStart, shift);
     out += jpeg.mid(l->scan.dataEnd);
     return out;
 }
@@ -704,6 +721,12 @@ std::optional<QByteArray> deleteBits(const QByteArray &jpeg, qint64 bitPos, int 
     if (count <= 0)
         return jpeg;
     return editBits(jpeg, bitPos, count, 0, 0, error);
+}
+
+std::optional<QByteArray> cutWithMarkers(const QByteArray &jpeg, qint64 bitPos, int count, int markers,
+                                         int firstNumber, QString *error)
+{
+    return editBits(jpeg, bitPos, count, 0, 0, error, markers, firstNumber);
 }
 
 std::optional<QByteArray> insertBits(const QByteArray &jpeg, qint64 bitPos, int count, int bit,
@@ -1030,6 +1053,340 @@ QVector<Candidate> searchResync(const QByteArray &jpeg, qint64 bitPos, int maxBi
         return std::abs(a.deltaBits) < std::abs(b.deltaBits);
     });
     return out;
+}
+
+
+// Where a scan's data really ends: its end-of-image marker. The walk's
+// dataEnd stops at the first byte no encoder writes, which may be damage.
+static qsizetype scanEnd(const QByteArray &jpeg, const jpegfile::Scan &scan)
+{
+    const qsizetype e = jpeg.indexOf(QByteArrayLiteral("\xFF\xD9"), scan.dataEnd);
+    return e < 0 ? jpeg.size() : e;
+}
+
+QVector<QVector<McuBits>> intervalBits(const QByteArray &jpeg)
+{
+    QVector<QVector<McuBits>> out;
+    const jpegfile::Structure s = jpegfile::walk(jpeg);
+    const Setup st = setup(jpeg, s);
+    if (!st.unsupported.isEmpty() || st.restartInterval <= 0)
+        return out;
+    auto whole = locate(jpeg, qint64(st.scan.dataStart) * 8, nullptr);
+    if (!whole)
+        return out;
+    const Raw &raw = whole->raw;
+    QVector<qint64> starts{0};
+    const qsizetype end = scanEnd(jpeg, st.scan);
+    for (const Rst &r : raw.rsts)
+        if (r.raw < raw.bytes.size() && raw.fileOffset[r.raw] < end)
+            starts.append(qint64(r.raw) * 8);
+    for (int n = 0; n < starts.size(); ++n) {
+        const qint64 end = n + 1 < starts.size() ? starts[n + 1] : raw.bits();
+        Reader r;
+        r.raw = &raw;
+        r.pos = starts[n];
+        int pred[4] = {0, 0, 0, 0};
+        QVector<McuBits> v;
+        for (int t = 0; t < st.restartInterval; ++t) {
+            const qint64 at = r.pos;
+            if (decodeMcu(st, r, pred) != 0 || r.pos > end)
+                break;
+            v.append({fileBitPos(raw, at), int(r.pos - at)});
+        }
+        out.append(v);
+    }
+    return out;
+}
+
+HolePlan planHole(const QByteArray &jpeg, qsizetype holeStart, qsizetype holeLen, qint64 originBit,
+                  qsizetype stopByte, int maxSkipBits)
+{
+    HolePlan plan;
+    const jpegfile::Structure s = jpegfile::walk(jpeg);
+    const Setup st = setup(jpeg, s);
+    if (!st.unsupported.isEmpty()) {
+        plan.error = st.unsupported;
+        return plan;
+    }
+    const int total = st.mcusX * st.mcusY;
+    const int R = st.restartInterval;
+    if (holeStart < st.scan.dataStart) {
+        plan.error = tr("The hole starts before the picture data: the header is damaged.");
+        return plan;
+    }
+
+    // The whole scan, read leniently, so that raw bit positions before and
+    // after the hole compare.
+    auto whole = locate(jpeg, qint64(st.scan.dataStart) * 8, nullptr);
+    if (!whole) {
+        plan.error = tr("The picture data cannot be read.");
+        return plan;
+    }
+    const Raw &raw = whole->raw;
+    const auto rawBit = [&](qint64 fileBit) -> qint64 {
+        const qsizetype i = raw.rawIndexOf(qsizetype(fileBit >> 3));
+        return i < 0 ? -1 : qint64(i) * 8 + (fileBit & 7);
+    };
+    // With restart markers, the previous hole's resume point and the next
+    // hole matter only inside this hole's interval: a marker between resyncs
+    // the map, and the tail ends at the marker.
+    if (R > 0) {
+        const auto markerBetween = [&](qint64 fromFileBit, qsizetype toByte) {
+            const qint64 a = rawBit(fromFileBit);
+            qint64 b = -1;
+            for (qsizetype x = toByte; x < toByte + 4 && b < 0; ++x)
+                b = rawBit(qint64(x) * 8);
+            if (a < 0 || b < 0)
+                return true;
+            const qsizetype next = raw.nextRst(qsizetype((a >> 3) + 1));
+            return next >= 0 && next <= qsizetype(b >> 3);
+        };
+        if (originBit >= 0 && markerBetween(originBit, holeStart))
+            originBit = -1;
+        if (stopByte >= 0 && markerBetween(qint64(holeStart + holeLen) * 8, stopByte))
+            stopByte = -1;
+    }
+
+    // The first MCU whose data reaches into the hole (m0), and where it
+    // starts. Counted from `originBit` when given: a true MCU boundary after
+    // an earlier hole, from where the decode is in step. From the scan's
+    // start otherwise, where the map is.
+    qint64 m0Raw = -1; // raw bit where MCU m0 starts
+    int m0 = -1;
+    if (originBit < 0 && R > 0) {
+        // Decode from the last marker before the hole, whose position is
+        // exact (the map can resync late after an earlier hole), until an
+        // MCU reaches into it. A whole interval before the hole means the
+        // hole took the next marker: m0 starts the interval after, its
+        // offset R, and the cut starts where the data ends.
+        qint64 holeRaw = -1;
+        for (qsizetype b = holeStart; b < holeStart + 4 && holeRaw < 0; ++b)
+            holeRaw = rawBit(qint64(b) * 8);
+        qint64 from = 0;
+        int interval = 0;
+        for (const Rst &r : raw.rsts)
+            if (holeRaw >= 0 && qint64(r.raw) * 8 <= holeRaw)
+                from = qint64(r.raw) * 8, ++interval;
+        Reader r;
+        r.raw = &raw;
+        r.pos = from;
+        int pred[4] = {0, 0, 0, 0};
+        for (int n = 0; holeRaw >= 0; ++n) {
+            const qint64 at = r.pos;
+            if (n == R) {
+                m0 = interval * R + n, m0Raw = at;
+                plan.m0InInterval = R;
+                break;
+            }
+            const quint8 a = decodeMcu(st, r, pred);
+            if (r.pos > holeRaw) {
+                m0 = interval * R + n, m0Raw = at;
+                plan.m0InInterval = n;
+                break;
+            }
+            if (a != 0)
+                break;
+        }
+    } else if (originBit < 0) {
+        const Map before = map(jpeg);
+        // Compared in unstuffed bits, as MCUs are counted: a stuffed FF 00
+        // in an MCU makes it longer in the file than its bit count.
+        qint64 holeRaw = -1;
+        for (qsizetype b = holeStart; b < holeStart + 4 && holeRaw < 0; ++b)
+            holeRaw = rawBit(qint64(b) * 8);
+        for (int i = 0; i < before.mcus.size() && holeRaw >= 0; ++i) {
+            const McuRecord &mc = before.mcus[i];
+            const qint64 at = rawBit(mc.bitPos);
+            if (at >= 0 && at + mc.bits > holeRaw) {
+                m0 = i;
+                m0Raw = at;
+                break;
+            }
+        }
+    } else {
+        Reader r;
+        r.raw = &raw;
+        r.pos = rawBit(originBit);
+        const qint64 holeRaw = rawBit(qint64(holeStart) * 8);
+        int pred[4] = {0, 0, 0, 0};
+        for (int n = 0; r.pos >= 0 && holeRaw >= 0; ++n) {
+            const qint64 at = r.pos;
+            const quint8 a = decodeMcu(st, r, pred);
+            if (r.pos > holeRaw) {
+                m0 = n;
+                m0Raw = at;
+                break;
+            }
+            if (a != 0 || n > total)
+                break;
+        }
+    }
+    if (m0 < 0 || m0Raw < 0) {
+        plan.error = tr("The hole lies past the end of the picture data, or the data before it does not decode.");
+        return plan;
+    }
+    plan.m0 = m0;
+    plan.cutFrom = fileBitPos(raw, m0Raw);
+    // With restart markers: the interval m0 lies in, counted along the
+    // markers left before it (the map's own index is short by whatever
+    // earlier holes swallowed), and the markers left in the whole scan.
+    int prevNumber = 7; // the marker before interval 0 would be number 7
+    if (R > 0) {
+        // The lenient read may run on past the scan's end: count only the
+        // markers before its end-of-image marker (the walk's end stops at
+        // the first damage).
+        const qsizetype end = scanEnd(jpeg, st.scan);
+        for (const Rst &r : raw.rsts)
+            if (r.raw < raw.bytes.size() && raw.fileOffset[r.raw] < end)
+                ++plan.markers;
+        for (const Rst &r : raw.rsts)
+            if (r.raw <= qsizetype(m0Raw >> 3))
+                ++plan.interval, prevNumber = r.number;
+    }
+
+    // The data after the hole.
+    qint64 tailStart = -1;
+    for (qsizetype b = holeStart + holeLen; b < holeStart + holeLen + 4 && tailStart < 0; ++b)
+        tailStart = rawBit(qint64(b) * 8);
+    if (tailStart < 0 || tailStart >= raw.bits() - 8) {
+        // Nothing follows: the hole runs to the end of the picture data, and
+        // everything from m0 on is lost.
+        if (stopByte >= 0) {
+            plan.error = tr("No picture data follows the hole.");
+            return plan;
+        }
+        plan.segmentEnd = R > 0 ? qMin(total, (m0 / R + 1) * R) : total;
+        if (R > 0 && raw.nextRst(qsizetype(m0Raw >> 3) + 1) >= 0) {
+            plan.error = tr("The hole is followed by a restart marker but no data; not supported yet.");
+            return plan;
+        }
+        plan.missing = plan.segmentEnd - m0;
+        plan.cutBits = raw.bits() - m0Raw;
+        plan.swallowed = -1; // whatever markers are missing went with the end
+        return plan;
+    }
+
+    // Where the tail has to decode cleanly to: the next hole, the next
+    // restart marker, or the end of the scan.
+    qint64 endBit = raw.bits();
+    plan.segmentEnd = total;
+    if (stopByte >= 0) {
+        const qint64 e = rawBit(qint64(stopByte) * 8);
+        if (e < 0 || e <= tailStart) {
+            plan.error = tr("The next hole follows too closely.");
+            return plan;
+        }
+        endBit = e;
+    } else if (R > 0) {
+        const qsizetype next = raw.nextRst(qsizetype(tailStart >> 3));
+        if (next >= 0)
+            endBit = qint64(next) * 8;
+        const int seg = m0 / R;
+        plan.segmentEnd = qMin(total, (seg + 1) * R);
+        // A hole that swallowed markers: the numbers of the markers on
+        // either side say how many, mod 8.
+        int nextNumber = -1;
+        for (const Rst &r : raw.rsts)
+            if (r.raw >= qsizetype(tailStart >> 3)) {
+                nextNumber = r.number;
+                break;
+            }
+        if (nextNumber >= 0)
+            plan.swallowed = (nextNumber - prevNumber - 1) & 7;
+        else // the tail runs to the end of the scan, in the last interval: whatever is left over
+            plan.swallowed = -1;
+    }
+    // Clean to the end: the last MCU leaves only padding before the marker
+    // (or the end of the data). Clean to the next hole: it got there.
+    const auto endsHere = [&](qint64 pos) {
+        return stopByte >= 0 ? pos >= endBit : pos <= endBit && endBit - pos < 8;
+    };
+
+    // Decodes the tail from `startBit`. Returns its MCU count (complete MCUs
+    // before endBit) if it decodes cleanly to the end condition, else -1.
+    // Paths through the same MCU boundary decode identically from there, so
+    // every boundary of a finished decode is remembered with the count still
+    // to come, and of a failed one as a dead end: Huffman self-
+    // synchronization makes most candidates merge within a few MCUs.
+    QHash<qint64, int> known; // boundary -> MCUs from there to the end, -1 = dead
+    // How many other starts' decodes pass through a boundary. A garbage start
+    // (a bit inside an MCU) is rarely run into by another decode, so the
+    // earliest start that others reach is (nearly always) a true boundary.
+    QHash<qint64, int> reached;
+    const int maxTail = R > 0 ? R : total - (originBit < 0 ? m0 : 0);
+    QVector<qint64> trail;
+    const auto decodeTail = [&](qint64 startBit) -> int {
+        Reader r;
+        r.raw = &raw;
+        r.pos = startBit;
+        int pred[4] = {0, 0, 0, 0};
+        trail.clear();
+        int n = 0;
+        int result = -1;
+        for (;;) {
+            if (endsHere(r.pos)) {
+                // An MCU running into the next hole is that hole's broken one.
+                result = stopByte >= 0 && r.pos > endBit ? n - 1 : n;
+                break;
+            }
+            if (r.pos != startBit)
+                reached[r.pos] += 1;
+            const auto it = known.constFind(r.pos);
+            if (it != known.constEnd()) {
+                result = it.value() < 0 ? -1 : n + it.value();
+                break;
+            }
+            if (n >= maxTail || r.pos > endBit)
+                break;
+            trail.append(r.pos);
+            if (decodeMcu(st, r, pred) != 0) {
+                if (stopByte >= 0 && r.pos >= endBit) // failed on the next hole's zeros: got there
+                    result = n;
+                break;
+            }
+            ++n;
+        }
+        for (int i = 0; i < trail.size(); ++i)
+            known.insert(trail[i], result < 0 ? -1 : result - i);
+        return result;
+    };
+
+    QVector<QPair<int, int>> cands; // skip, MCUs
+    for (int k = 0; k <= maxSkipBits && tailStart + k < endBit; ++k) {
+        const int n = decodeTail(tailStart + k);
+        if (n <= 0)
+            continue;
+        if (R > 0 && n > R)
+            continue;
+        cands.append({k, n});
+    }
+    plan.candidates = cands.size();
+    // A stretch of a few MCUs at most before the next restart marker, which
+    // pins everything after it: the lead drop would fill them anyway.
+    if (cands.isEmpty() && R > 0 && stopByte < 0 && endBit < raw.bits() && endBit - tailStart < 8 * raw.bits() / total) {
+        // No whole MCU decodes in it before the next restart marker, which pins
+        // everything after it: the rest of this interval is lost too.
+        plan.resumeBit = fileBitPos(raw, endBit);
+        plan.skipBits = int(endBit - tailStart);
+        plan.cutBits = endBit - m0Raw;
+        return plan;
+    }
+    if (cands.isEmpty()) {
+        plan.error = tr("No bit offset after the hole decodes cleanly to %1.")
+                         .arg(stopByte >= 0 ? tr("the next hole") : tr("the end"));
+        return plan;
+    }
+    int pick = 0;
+    for (int i = 0; i < cands.size(); ++i)
+        if (reached.value(tailStart + cands[i].first) >= 2) {
+            pick = i;
+            break;
+        }
+    plan.skipBits = cands[pick].first;
+    plan.tailMcus = cands[pick].second;
+    plan.resumeBit = fileBitPos(raw, tailStart + plan.skipBits);
+    plan.cutBits = tailStart + plan.skipBits - m0Raw;
+    return plan;
 }
 
 } // namespace bitstream

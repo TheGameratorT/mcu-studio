@@ -152,6 +152,8 @@ add_library(mcu_core STATIC
     src/DctEdge.h
     src/Exif.cpp
     src/Exif.h
+    src/HoleRepair.cpp
+    src/HoleRepair.h
     src/ImageDocument.cpp
     src/ImageDocument.h
     src/JpegRepair.cpp

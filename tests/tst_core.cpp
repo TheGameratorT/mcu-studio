@@ -16,6 +16,7 @@
 #include "DonorHeader.h"
 #include "DonorSearch.h"
 #include "Exif.h"
+#include "HoleRepair.h"
 #include "ImageDocument.h"
 #include "JpegRepair.h"
 #include "JpegStructure.h"
@@ -469,6 +470,185 @@ private slots:
         const bitstream::Map bm = bitstream::map(broken);
         QVERIFY(bm.isValid());
         QVERIFY(bm.firstAnomaly >= victim - 1);
+    }
+
+    // Known holes: zero two stretches of a clean file, as a disk image with bad
+    // sectors would, and repair. Every MCU the repair keeps has to be the
+    // original's, at its original position.
+    void knownHolesRepairPlacesEverythingKept()
+    {
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.quality = 92;
+        s.seed = 3;
+        const QByteArray clean = testutil::make(s);
+        const qsizetype start = scanStart(clean), len = clean.size() - start;
+        QByteArray damaged = clean;
+        QVector<holes::Hole> hs{{start + len * 3 / 10, 1024}, {start + len * 6 / 10, 1024}};
+        for (const auto &h : hs)
+            std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result r = holes::repair(damaged, hs);
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        QCOMPARE(r.outcomes.size(), 2);
+        QCOMPARE(r.outcomes[0].how, QStringLiteral("estimated"));
+        QVERIFY(!r.lowConfidence);
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QVERIFY2(v->acMismatches == 0, qPrintable(r.log.join(QLatin1Char('\n'))));
+        QVERIFY(v->kept > jr::probe(clean)->mcuCount() * 9 / 10);
+        for (int c = 0; c < 3; ++c)
+            QVERIFY2(std::abs(v->dcOffsetError[c]) <= 2, qPrintable(QStringLiteral("DC offset error %1 %2 %3").arg(v->dcOffsetError[0]).arg(v->dcOffsetError[1]).arg(v->dcOffsetError[2])));
+    }
+
+    // With restart markers every row, a hole inside one interval is pinned by
+    // it: the tail ends at the interval's end, and nothing else moves.
+    void knownHoleInsideRestartInterval()
+    {
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.quality = 92;
+        s.restartInterval = 64; // one MCU row
+        const QByteArray clean = testutil::make(s);
+        // A short hole well inside the interval after the 20th marker.
+        qsizetype at = scanStart(clean);
+        for (int seen = 0; seen < 20; ++at)
+            if (quint8(clean[at]) == 0xFF && (quint8(clean[at + 1]) & 0xF8) == 0xD0)
+                ++seen;
+        qsizetype next = at;
+        while (!(quint8(clean[next]) == 0xFF && (quint8(clean[next + 1]) & 0xF8) == 0xD0))
+            ++next;
+        QVERIFY(next - at > 600);
+        const holes::Hole h{at + (next - at) / 3, 200};
+        QByteArray damaged = clean;
+        std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result r = holes::repair(damaged, {h});
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        QCOMPARE(r.outcomes.first().how, QStringLiteral("restart interval"));
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QVERIFY2(v->acMismatches == 0, qPrintable(r.log.join(QLatin1Char('\n')) + QStringLiteral("\nmismatches at") + [&] { QString l; for (int m : v->mismatches) l += QStringLiteral(" %1").arg(m); return l; }()));
+    }
+
+    void knownHoleSwallowingRestartMarkers()
+    {
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.quality = 92;
+        s.restartInterval = 4; // as Olympus and Fujifilm write: a 2 KiB hole swallows a dozen markers or more
+        const QByteArray clean = testutil::make(s);
+        const qsizetype start = scanStart(clean);
+        const holes::Hole h{start + (clean.size() - start) * 2 / 5, 2048};
+        int swallowed = 0;
+        for (qsizetype b = h.offset; b < h.offset + h.length; ++b)
+            if (quint8(clean[b]) == 0xFF && (quint8(clean[b + 1]) & 0xF8) == 0xD0)
+                ++swallowed;
+        QVERIFY(swallowed > 8); // more than the marker numbers alone tell
+        QByteArray damaged = clean;
+        std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result r = holes::repair(damaged, {h});
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        QCOMPARE(r.plans.first().swallowed, swallowed);
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QCOMPARE(v->acMismatches, 0);
+        for (int c = 0; c < 3; ++c) // DC restarts at each marker: exact
+            QCOMPARE(v->dcOffsetError[c], 0);
+    }
+
+    void knownHolesSplittingSwallowedMarkers()
+    {
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.quality = 92;
+        s.restartInterval = 4;
+        const QByteArray clean = testutil::make(s);
+        const qsizetype start = scanStart(clean), len = clean.size() - start;
+        const QVector<holes::Hole> hs{{start + len * 3 / 10, 2048}, {start + len * 6 / 10, 2048}};
+        QVector<int> swallowed;
+        for (const holes::Hole &h : hs) {
+            int n = 0;
+            for (qsizetype b = h.offset; b < h.offset + h.length; ++b)
+                if (quint8(clean[b]) == 0xFF && (quint8(clean[b + 1]) & 0xF8) == 0xD0)
+                    ++n;
+            QVERIFY(n > 8); // only the total says how many beyond the marker numbers
+            swallowed << n;
+        }
+        QByteArray damaged = clean;
+        for (const holes::Hole &h : hs)
+            std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result r = holes::repair(damaged, hs);
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        QCOMPARE(r.plans[0].swallowed, swallowed[0]);
+        QCOMPARE(r.plans[1].swallowed, swallowed[1]);
+        QVERIFY(!r.lowConfidence);
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QCOMPARE(v->acMismatches, 0);
+    }
+
+    void knownHolesSharingARestartInterval()
+    {
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.quality = 92;
+        s.restartInterval = 64 * 16; // 16 MCU rows, as phones write a handful of strips per picture
+        const QByteArray clean = testutil::make(s);
+        qsizetype at = scanStart(clean); // the first marker
+        while (!(quint8(clean[at]) == 0xFF && (quint8(clean[at + 1]) & 0xF8) == 0xD0))
+            ++at;
+        qsizetype next = at + 2; // the second
+        while (!(quint8(clean[next]) == 0xFF && (quint8(clean[next + 1]) & 0xF8) == 0xD0))
+            ++next;
+        const qsizetype span = next - at;
+        const QVector<holes::Hole> hs{{at + span / 4, 1024}, {at + span * 3 / 5, 1024}};
+        QByteArray damaged = clean;
+        for (const holes::Hole &h : hs)
+            std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result r = holes::repair(damaged, hs);
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        QCOMPARE(r.outcomes.size(), 2);
+        QCOMPARE(r.outcomes[0].how, QStringLiteral("estimated"));
+        QCOMPARE(r.outcomes[1].how, QStringLiteral("forced"));
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QVERIFY2(v->acMismatches == 0, qPrintable(r.log.join(QLatin1Char('\n'))));
+    }
+
+    void knownHoleToTheEndWithRestartMarkers()
+    {
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.quality = 92;
+        s.restartInterval = 64; // one MCU row: 48 intervals
+        const QByteArray clean = testutil::make(s);
+        qsizetype last = scanStart(clean);
+        for (qsizetype b = last; b + 1 < clean.size(); ++b)
+            if (quint8(clean[b]) == 0xFF && (quint8(clean[b + 1]) & 0xF8) == 0xD0)
+                last = b + 2;
+        const qsizetype eoi = clean.size() - 2;
+        QVERIFY(eoi - last > 300);
+        const holes::Hole h{last + (eoi - last) / 2, eoi - (last + (eoi - last) / 2)};
+        QByteArray damaged = clean;
+        std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result r = holes::repair(damaged, {h});
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        QVERIFY2(r.outcomes.first().lostAt >= 47 * 64, qPrintable(r.log.join(QLatin1Char('\n'))));
+        QCOMPARE(r.outcomes.first().lostAt + r.outcomes.first().lost, 48 * 64);
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QCOMPARE(v->acMismatches, 0);
     }
 
     void bitEditsRoundTrip()
