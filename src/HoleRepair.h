@@ -8,16 +8,25 @@
 //
 // The repair cuts the hole out of the stream, inserts the MCUs it held as many
 // as the MCU count says went missing, offsets the DC of the resumed picture so
-// it continues the rows above, and fills the inserted MCUs by interpolating
-// between the pixel rows above and below them. Every MCU outside the inserted
+// it continues the rows above (place), and fills the inserted MCUs from an
+// embedded preview, another copy, a local model or by interpolating between
+// the pixel rows above and below them (fillLost). Every MCU outside the inserted
 // ones keeps its exact coefficients (the DC offset aside, which is exact too).
 #pragma once
 
 #include <QByteArray>
+#include <QImage>
+#include <QPoint>
+#include <QRectF>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 
+#include <QImage>
+#include <QPoint>
+#include <QRectF>
+#include <functional>
+#include <functional>
 #include <optional>
 
 #include "Bitstream.h"
@@ -54,10 +63,46 @@ struct Cues {
     bool search = false; // the preview judges every count, not only those the bits make plausible
 };
 
-struct Options {
-    bool fill = true;       // fill the re-inserted MCUs (else they keep the insert's duplicates)
-    bool usePreview = true; // find an embedded preview and use it to place, color and fill
+// How the lost MCUs are placed.
+struct PlaceOptions {
+    bool usePreview = true;   // find an embedded preview and use it to place and color the segments
     Cues cues;
+    bool joint = true;        // decide the rows of all holes at once after the first pass
+    bool refine = true;       // then shift runs of segments sideways where the seams say so
+    double refineGain = 0.8;  // both: a change must lower its cost below this share
+};
+
+// An embedded preview: the image and the part of the frame it shows.
+struct Preview {
+    QImage image;  // RGB888
+    QRectF region; // the part of the frame it shows, in the frame's pixels
+    bool isNull() const { return image.isNull(); }
+};
+
+// What fills the lost MCUs. Each strategy of a chain fills those it can and
+// leaves the rest to the next.
+enum class FillStrategy {
+    None,        // fills nothing: the MCUs keep the insert's duplicates
+    Preview,     // the embedded preview, where it shows the frame (a centre crop: only there)
+    Reference,   // another copy of the picture (FillOptions::referencePath)
+    Lama,        // the local LaMa inpainting model: made up, not recovered
+    Interpolate, // between the rows above and below
+};
+
+struct FillOptions {
+    QVector<FillStrategy> chain{FillStrategy::Preview, FillStrategy::Interpolate};
+    QString referencePath;
+    QPoint referenceOffset;   // in MCUs, as the reference fill dialog takes it
+    QString lamaModelPath;    // empty: the app's download location
+    bool lamaGpu = false;
+    int quarterTurns = 0;     // turns clockwise that stand the picture upright, for the model
+    std::function<void(int done, int total)> progress; // the model's windows
+};
+
+struct Options {
+    PlaceOptions place;
+    FillOptions fill;
+    bool doFill = true;
 };
 
 struct Result {
@@ -68,6 +113,7 @@ struct Result {
     QVector<Outcome> outcomes;   // one per hole
     int filledMcus = 0;
     int mcusX = 0;               // MCUs per row
+    Preview preview;             // the embedded preview the placement used, null without
     QByteArray lost;             // per final MCU, 1 where nothing was recovered (filled)
     bool lowConfidence = false;  // an estimated missing count had a small margin
     bool ok() const { return error.isEmpty(); }
@@ -82,6 +128,28 @@ QVector<Hole> readSidecar(const QString &path, QString *error = nullptr);
 // embedded preview no hole touched (Exif thumbnail, camera preview) helps place and color the
 // segments and fills the lost MCUs; `cues` weighs the placement cues against each other.
 Result repair(const QByteArray &jpeg, QVector<Hole> holes, const Options &options = {});
+
+// The two halves of repair(). place() leaves the lost MCUs holding the
+// insert's duplicates and marks them in `lost`; fillLost() fills them in
+// `placed.jpeg`, strategy by strategy, and logs which filled how many.
+Result place(const QByteArray &jpeg, QVector<Hole> holes, const PlaceOptions &options = {});
+bool fillLost(Result &placed, const FillOptions &options, QString *error);
+
+// The largest embedded JPEG (Exif thumbnail, maker-note preview, MPF image)
+// that no hole touches, and the part of a width x height frame it shows.
+// Whether it shows this picture is for the caller to check.
+Preview findPreview(const QByteArray &jpeg, const QVector<Hole> &holes, int width, int height);
+
+// Between place and fill: which MCUs of a placed file are lost, and what it
+// was placed from (for the preview). Written beside the placed file.
+struct LostSidecar {
+    QString input;        // the damaged file
+    QVector<Hole> holes;
+    int mcusX = 0, mcusY = 0;
+    QByteArray lost;      // mcusX * mcusY, 1 where lost
+};
+bool writeLostSidecar(const QString &path, const LostSidecar &sidecar, QString *error);
+std::optional<LostSidecar> readLostSidecar(const QString &path, QString *error);
 
 // For tests with synthetic holes: how the MCUs a repair kept compare with the
 // intact original. Every kept MCU should match it exactly in its AC

@@ -3,6 +3,7 @@
 
 #include <QBuffer>
 #include <QCryptographicHash>
+#include <QFileInfo>
 #include <QImage>
 #include <QTemporaryDir>
 #include <QTest>
@@ -50,10 +51,12 @@ QString writeTemp(const QTemporaryDir &dir, const QString &name, const QByteArra
 }
 
 // Scan data starts right after the first SOS segment.
-// `jpeg` with an Exif thumbnail of itself, `width` pixels wide.
-QByteArray withOwnThumbnail(const QByteArray &jpeg, int width)
+// `jpeg` with an Exif thumbnail of itself (of `crop` of it, if given), `width` pixels wide.
+QByteArray withOwnThumbnail(const QByteArray &jpeg, int width, QRect crop = {})
 {
-    const QImage full = QImage::fromData(jpeg, "JPEG");
+    QImage full = QImage::fromData(jpeg, "JPEG");
+    if (crop.isValid())
+        full = full.copy(crop);
     QByteArray thumb;
     QBuffer buf(&thumb);
     buf.open(QIODevice::WriteOnly);
@@ -603,7 +606,9 @@ private slots:
         QVector<holes::Hole> hs;
         multiRowCase(&clean, &damaged, &hs);
         for (const bool preview : {false, true}) {
-            const holes::Result r = holes::repair(damaged, hs, {true, preview, {}});
+            holes::Options o;
+            o.place.usePreview = preview;
+            const holes::Result r = holes::repair(damaged, hs, o);
             QVERIFY2(r.ok(), qPrintable(r.error));
             QCOMPARE(r.log.filter(QStringLiteral("embedded preview")).isEmpty(), !preview);
             QString err;
@@ -625,7 +630,7 @@ private slots:
         const holes::Result base = holes::repair(damaged, hs);
         QVERIFY2(base.ok(), qPrintable(base.error));
         holes::Options alone;
-        alone.cues = {0, 0, 0, 0, 1, true};
+        alone.place.cues = {0, 0, 0, 0, 1, true};
         const holes::Result r = holes::repair(damaged, hs, alone);
         QVERIFY2(r.ok(), qPrintable(r.error));
         QString err;
@@ -636,13 +641,148 @@ private slots:
             if (oc.how == QLatin1String("estimated"))
                 QCOMPARE(oc.previewAt, oc.lostAt + oc.lost);
         holes::Options none;
-        none.cues = {0, 0, 0, 0, 0, false};
+        none.place.cues = {0, 0, 0, 0, 0, false};
         const holes::Result z = holes::repair(damaged, hs, none);
         QVERIFY2(z.ok(), qPrintable(z.error));
         bool differs = false;
         for (int i = 0; i < z.outcomes.size(); ++i)
             differs |= z.outcomes[i].lost != base.outcomes[i].lost;
         QVERIFY(differs);
+    }
+
+    // place then fillLost is repair; the sidecar between them carries the
+    // lost MCUs, and a fill from it makes the same file.
+    void knownHolePlaceThenFill()
+    {
+        QByteArray clean, damaged;
+        QVector<holes::Hole> hs;
+        multiRowCase(&clean, &damaged, &hs);
+        const holes::Result whole = holes::repair(damaged, hs);
+        QVERIFY2(whole.ok(), qPrintable(whole.error));
+        holes::Result placed = holes::place(damaged, hs);
+        QVERIFY2(placed.ok(), qPrintable(placed.error));
+        QVERIFY(!placed.preview.isNull());
+        const QByteArray unfilled = placed.jpeg;
+        QString err;
+        QVERIFY2(holes::fillLost(placed, {}, &err), qPrintable(err));
+        QCOMPARE(placed.jpeg, whole.jpeg);
+        QCOMPARE(placed.filledMcus, whole.filledMcus);
+
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("placed.jpg.lost.json"));
+        const int mcusY = int(placed.lost.size() / placed.mcusX);
+        QVERIFY2(holes::writeLostSidecar(path, {QStringLiteral("in.jpg"), hs, placed.mcusX, mcusY, placed.lost}, &err),
+                 qPrintable(err));
+        const auto sc = holes::readLostSidecar(path, &err);
+        QVERIFY2(sc, qPrintable(err));
+        QCOMPARE(sc->lost, placed.lost);
+        QCOMPARE(sc->holes.size(), hs.size());
+        QCOMPARE(sc->holes.last().offset, hs.last().offset);
+        holes::Result again;
+        again.jpeg = unfilled, again.lost = sc->lost, again.mcusX = sc->mcusX;
+        const QImage frame = QImage::fromData(clean, "JPEG");
+        again.preview = holes::findPreview(damaged, sc->holes, frame.width(), frame.height());
+        QVERIFY2(holes::fillLost(again, {}, &err), qPrintable(err));
+        QCOMPARE(again.jpeg, whole.jpeg);
+    }
+
+    // A 4:3 thumbnail of a 16:9 picture's middle fills the lost MCUs there,
+    // interpolation the rest; at least as close as interpolating them all.
+    // The chain {None} fills nothing.
+    void knownHoleFillChain()
+    {
+        Spec s;
+        s.width = 1024;
+        s.height = 576;
+        s.quality = 92;
+        s.seed = 5;
+        const QByteArray clean = withOwnThumbnail(testutil::make(s), 256, QRect(128, 0, 768, 576));
+        const qsizetype start = scanStart(clean), len = clean.size() - start;
+        QByteArray damaged = clean;
+        const QVector<holes::Hole> hs{{start + len / 3, 6144}, {start + len * 2 / 3, 6144}};
+        for (const auto &h : hs)
+            std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result placed = holes::place(damaged, hs);
+        QVERIFY2(placed.ok(), qPrintable(placed.error));
+        QVERIFY(!placed.preview.isNull());
+        QVERIFY(placed.preview.region.width() < 1000);
+        const int lost = int(std::count(placed.lost.begin(), placed.lost.end(), char(1)));
+        double err[2];
+        for (const bool preview : {false, true}) {
+            holes::Result r = placed;
+            holes::FillOptions f;
+            if (!preview)
+                f.chain = {holes::FillStrategy::Interpolate};
+            QString e;
+            QVERIFY2(holes::fillLost(r, f, &e), qPrintable(e));
+            QCOMPARE(r.filledMcus, lost);
+            QCOMPARE(!r.log.filter(QStringLiteral("from the embedded preview")).isEmpty(), preview);
+            QVERIFY(!r.log.filter(QStringLiteral("by interpolating")).isEmpty());
+            const auto v = holes::compare(r, clean, &e);
+            QVERIFY2(v, qPrintable(e));
+            QCOMPARE(v->acMismatches, 0);
+            err[preview] = v->fillError;
+        }
+        QVERIFY2(err[1] <= err[0], qPrintable(QStringLiteral("fill error %1 with the preview, %2 without").arg(err[1]).arg(err[0])));
+        holes::Result r = placed;
+        QString e;
+        QVERIFY(holes::fillLost(r, {{holes::FillStrategy::None}}, &e));
+        QCOMPARE(r.filledMcus, 0);
+        QCOMPARE(r.jpeg, placed.jpeg);
+    }
+
+    // Another copy of the picture fills the lost MCUs closer to the original
+    // than interpolating does.
+    void knownHoleFillReference()
+    {
+        QByteArray clean, damaged;
+        QVector<holes::Hole> hs;
+        multiRowCase(&clean, &damaged, &hs);
+        holes::Options o;
+        o.place.usePreview = false;
+        o.doFill = false;
+        const holes::Result placed = holes::repair(damaged, hs, o);
+        QVERIFY2(placed.ok(), qPrintable(placed.error));
+        QTemporaryDir dir;
+        const QString ref = dir.filePath(QStringLiteral("ref.png"));
+        QVERIFY(QImage::fromData(clean, "JPEG").save(ref));
+        double err[2];
+        for (const bool reference : {false, true}) {
+            holes::Result r = placed;
+            holes::FillOptions f;
+            f.chain = {reference ? holes::FillStrategy::Reference : holes::FillStrategy::Interpolate};
+            f.referencePath = ref;
+            QString e;
+            QVERIFY2(holes::fillLost(r, f, &e), qPrintable(e));
+            const auto v = holes::compare(r, clean, &e);
+            QVERIFY2(v, qPrintable(e));
+            err[reference] = v->fillError;
+        }
+        QVERIFY2(err[1] < err[0], qPrintable(QStringLiteral("fill error %1 from the reference, %2 interpolated").arg(err[1]).arg(err[0])));
+    }
+
+    // The local model fills every lost MCU and touches nothing else. Needs a
+    // build with ONNX Runtime and the model at MCU_TEST_LAMA_MODEL.
+    void knownHoleFillLama()
+    {
+        const QString model = qEnvironmentVariable("MCU_TEST_LAMA_MODEL");
+        QString why;
+        if (!aifill::localModelSupported(&why) || model.isEmpty() || !QFileInfo::exists(model))
+            QSKIP("no local model (ONNX Runtime build and MCU_TEST_LAMA_MODEL)");
+        QByteArray clean, damaged;
+        QVector<holes::Hole> hs;
+        multiRowCase(&clean, &damaged, &hs);
+        holes::Result r = holes::place(damaged, hs);
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        holes::FillOptions f;
+        f.chain = {holes::FillStrategy::Lama};
+        f.lamaModelPath = model;
+        QString e;
+        QVERIFY2(holes::fillLost(r, f, &e), qPrintable(e));
+        QCOMPARE(r.filledMcus, int(std::count(r.lost.begin(), r.lost.end(), char(1))));
+        const auto v = holes::compare(r, clean, &e);
+        QVERIFY2(v, qPrintable(e));
+        QCOMPARE(v->acMismatches, 0);
     }
 
     // The lost MCUs filled from the thumbnail come closer to the original
@@ -661,7 +801,9 @@ private slots:
             std::memset(damaged.data() + h.offset, 0, size_t(h.length));
         double err[2];
         for (const bool preview : {false, true}) {
-            const holes::Result r = holes::repair(damaged, hs, {true, preview, {}});
+            holes::Options o;
+            o.place.usePreview = preview;
+            const holes::Result r = holes::repair(damaged, hs, o);
             QVERIFY2(r.ok(), qPrintable(r.error));
             QString e;
             const auto v = holes::compare(r, clean, &e);

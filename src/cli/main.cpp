@@ -15,6 +15,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -24,7 +25,9 @@
 #include <QThread>
 
 #include <cstdio>
+#include <functional>
 
+#include "AiFill.h"
 #include "Analysis.h"
 #include "Bitstream.h"
 #include "DonorHeader.h"
@@ -317,52 +320,99 @@ QString verifyHoles(const holes::Result &r, const QByteArray &original)
         .arg(v->fillError, 0, 'f', 2);
 }
 
-int cmdHoles(const QStringList &args, const QStringList &holeSpecs, const QString &sidecar, bool noFill,
-             bool noPreview, const QString &cues, const QString &verify, const QString &output, bool json)
+// The repair options of holes, place and fill, from the parser's values.
+// shortcut: name=value lists are parsed by hand, one per option; fine at
+// this size, a table if they grow.
+bool holeOptions(const QCommandLineParser &parser, holes::Options *opt, QString *error)
 {
-    holes::Options opt;
-    opt.fill = !noFill, opt.usePreview = !noPreview;
-    for (const QString &kv : cues.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
-        const QStringList p = kv.split(QLatin1Char('='));
-        bool ok = p.size() == 2;
-        const double w = ok ? p[1].toDouble(&ok) : 0;
-        double *slot = p[0] == QLatin1String("level")     ? &opt.cues.level
-            : p[0] == QLatin1String("breaks")             ? &opt.cues.breaks
-            : p[0] == QLatin1String("wrap")               ? &opt.cues.wrap
-            : p[0] == QLatin1String("bits")               ? &opt.cues.bits
-            : p[0] == QLatin1String("preview")            ? &opt.cues.preview
+    opt->place.usePreview = !parser.isSet(QStringLiteral("no-preview"));
+    const auto pairs = [&](const QString &name, const std::function<bool(const QString &, double)> &set) {
+        for (const QString &kv : parser.value(name).split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            const QStringList p = kv.split(QLatin1Char('='));
+            bool ok = p.size() == 2;
+            const double w = ok ? p[1].toDouble(&ok) : 0;
+            if (!ok || w < 0 || !set(p[0], w)) {
+                *error = QStringLiteral("--%1: cannot use \"%2\"; see --help").arg(name, kv);
+                return false;
+            }
+        }
+        return true;
+    };
+    holes::Cues &c = opt->place.cues;
+    if (!pairs(QStringLiteral("cues"), [&](const QString &k, double w) {
+            double *slot = k == QLatin1String("level")    ? &c.level
+                : k == QLatin1String("breaks")            ? &c.breaks
+                : k == QLatin1String("wrap")              ? &c.wrap
+                : k == QLatin1String("bits")              ? &c.bits
+                : k == QLatin1String("preview")           ? &c.preview
                                                           : nullptr;
-        if (p[0] == QLatin1String("search") && ok)
-            opt.cues.search = w != 0;
-        else if (!slot || !ok || w < 0)
-            return fail(QStringLiteral("--cues wants NAME=WEIGHT,... with level, breaks, wrap, bits, preview, search; got \"%1\"").arg(kv));
-        else
-            *slot = w;
+            if (k == QLatin1String("search"))
+                return c.search = w != 0, true;
+            return slot && (*slot = w, true);
+        }))
+        return false;
+    if (!pairs(QStringLiteral("passes"), [&](const QString &k, double w) {
+            if (k == QLatin1String("joint"))
+                return opt->place.joint = w != 0, true;
+            if (k == QLatin1String("refine"))
+                return opt->place.refine = w != 0, true;
+            if (k == QLatin1String("gain") && w > 0 && w <= 1)
+                return opt->place.refineGain = w, true;
+            return false;
+        }))
+        return false;
+    holes::FillOptions &f = opt->fill;
+    if (parser.isSet(QStringLiteral("no-fill")))
+        opt->doFill = false;
+    if (parser.isSet(QStringLiteral("fill"))) {
+        f.chain.clear();
+        for (const QString &name : parser.value(QStringLiteral("fill")).split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            static const QHash<QString, holes::FillStrategy> names{
+                {QStringLiteral("none"), holes::FillStrategy::None},
+                {QStringLiteral("preview"), holes::FillStrategy::Preview},
+                {QStringLiteral("reference"), holes::FillStrategy::Reference},
+                {QStringLiteral("lama"), holes::FillStrategy::Lama},
+                {QStringLiteral("interpolate"), holes::FillStrategy::Interpolate}};
+            if (!names.contains(name)) {
+                *error = QStringLiteral("--fill: unknown strategy \"%1\" (none, preview, reference, lama, interpolate)").arg(name);
+                return false;
+            }
+            f.chain.append(names.value(name));
+        }
     }
-    if (args.isEmpty())
-        return fail(QStringLiteral("holes needs a file"));
-    QByteArray bytes;
-    if (!readAll(args.first(), &bytes))
-        return 1;
-    QVector<holes::Hole> hs;
-    QString err;
-    QString side = sidecar;
-    if (side.isEmpty() && holeSpecs.isEmpty() && QFileInfo::exists(args.first() + QStringLiteral(".holes.json")))
-        side = args.first() + QStringLiteral(".holes.json");
-    if (!side.isEmpty()) {
-        hs = holes::readSidecar(side, &err);
-        if (!err.isEmpty())
-            return fail(err);
+    f.referencePath = parser.value(QStringLiteral("reference"));
+    if (f.chain.contains(holes::FillStrategy::Reference) && f.referencePath.isEmpty()) {
+        *error = QStringLiteral("--fill reference needs --reference FILE");
+        return false;
     }
-    for (const QString &spec : holeSpecs) {
-        const QStringList p = spec.split(QLatin1Char(':'));
-        if (p.size() != 2)
-            return fail(QStringLiteral("--hole wants OFFSET:LENGTH, got \"%1\"").arg(spec));
-        hs.append(holes::Hole{p[0].toLongLong(nullptr, 0), p[1].toLongLong(nullptr, 0)});
+    if (parser.isSet(QStringLiteral("reference-offset"))) {
+        const QStringList xy = parser.value(QStringLiteral("reference-offset")).split(QLatin1Char(','));
+        bool okX = false, okY = false;
+        if (xy.size() == 2)
+            f.referenceOffset = {xy[0].toInt(&okX), xy[1].toInt(&okY)};
+        if (!okX || !okY) {
+            *error = QStringLiteral("--reference-offset wants X,Y in MCUs");
+            return false;
+        }
     }
-    if (hs.isEmpty())
-        return fail(QStringLiteral("no holes given: --hole OFFSET:LENGTH, --holes FILE, or FILE.holes.json beside it"));
-    const holes::Result r = holes::repair(bytes, hs, opt);
+    f.lamaModelPath = parser.value(QStringLiteral("lama-model"));
+    if (f.lamaModelPath.isEmpty() && f.chain.contains(holes::FillStrategy::Lama)) {
+        // Where the app downloads the model: under its own names, not the CLI's.
+        const QString app = QCoreApplication::applicationName(), org = QCoreApplication::organizationName();
+        QCoreApplication::setApplicationName(QStringLiteral("MCU Studio"));
+        QCoreApplication::setOrganizationName(QStringLiteral("TheGameratorT"));
+        f.lamaModelPath = aifill::Settings::load().effectiveLamaModelPath();
+        QCoreApplication::setApplicationName(app);
+        QCoreApplication::setOrganizationName(org);
+    }
+    f.lamaGpu = parser.isSet(QStringLiteral("lama-gpu"));
+    f.quarterTurns = ((parser.value(QStringLiteral("turns")).toInt() % 4) + 4) % 4;
+    f.progress = [](int done, int total) { err() << "lama: window " << done << '/' << total << Qt::endl; };
+    return true;
+}
+
+void printHoles(const holes::Result &r, bool json)
+{
     if (json) {
         QJsonObject o;
         o.insert(QStringLiteral("ok"), r.ok());
@@ -401,6 +451,11 @@ int cmdHoles(const QStringList &args, const QStringList &holeSpecs, const QStrin
         if (!r.ok())
             out() << "error: " << r.error << '\n';
     }
+}
+
+// The end of holes, place and fill: verify against an original, write.
+int finishHoles(const holes::Result &r, const QString &verify, const QString &output, bool json)
+{
     if (!r.ok())
         return 1;
     if (!verify.isEmpty()) {
@@ -416,6 +471,94 @@ int cmdHoles(const QStringList &args, const QStringList &holeSpecs, const QStrin
             out() << "wrote " << output << '\n';
     }
     return 0;
+}
+
+// holes (place and fill) or place (and write the lost-MCU sidecar beside -o).
+int cmdHoles(const QStringList &args, const QCommandLineParser &parser, bool placeOnly, const QString &verify,
+             const QString &output, bool json)
+{
+    if (args.isEmpty())
+        return fail(QStringLiteral("%1 needs a file").arg(placeOnly ? "place" : "holes"));
+    if (placeOnly && output.isEmpty())
+        return fail(QStringLiteral("place needs -o OUT.jpg (the lost MCUs are listed in OUT.jpg.lost.json)"));
+    holes::Options opt;
+    QString err;
+    if (!holeOptions(parser, &opt, &err))
+        return fail(err);
+    QByteArray bytes;
+    if (!readAll(args.first(), &bytes))
+        return 1;
+    QVector<holes::Hole> hs;
+    QString side = parser.value(QStringLiteral("holes"));
+    const QStringList holeSpecs = parser.values(QStringLiteral("hole"));
+    if (side.isEmpty() && holeSpecs.isEmpty() && QFileInfo::exists(args.first() + QStringLiteral(".holes.json")))
+        side = args.first() + QStringLiteral(".holes.json");
+    if (!side.isEmpty()) {
+        hs = holes::readSidecar(side, &err);
+        if (!err.isEmpty())
+            return fail(err);
+    }
+    for (const QString &spec : holeSpecs) {
+        const QStringList p = spec.split(QLatin1Char(':'));
+        if (p.size() != 2)
+            return fail(QStringLiteral("--hole wants OFFSET:LENGTH, got \"%1\"").arg(spec));
+        hs.append(holes::Hole{p[0].toLongLong(nullptr, 0), p[1].toLongLong(nullptr, 0)});
+    }
+    if (hs.isEmpty())
+        return fail(QStringLiteral("no holes given: --hole OFFSET:LENGTH, --holes FILE, or FILE.holes.json beside it"));
+    if (placeOnly)
+        opt.doFill = false;
+    const holes::Result r = holes::repair(bytes, hs, opt);
+    printHoles(r, json);
+    if (placeOnly && r.ok()) {
+        const holes::LostSidecar sc{QFileInfo(args.first()).absoluteFilePath(), hs, r.mcusX,
+                                    r.mcusX > 0 ? int(r.lost.size() / r.mcusX) : 0, r.lost};
+        if (!holes::writeLostSidecar(output + QStringLiteral(".lost.json"), sc, &err))
+            return fail(err);
+        if (!json)
+            out() << "wrote " << output << ".lost.json\n";
+    }
+    return finishHoles(r, verify, output, json);
+}
+
+// fill: the lost MCUs of a placed file, as its sidecar lists them.
+int cmdFill(const QStringList &args, const QCommandLineParser &parser, const QString &verify, const QString &output,
+            bool json)
+{
+    if (args.isEmpty())
+        return fail(QStringLiteral("fill needs a placed file (from place)"));
+    holes::Options opt;
+    QString err;
+    if (!holeOptions(parser, &opt, &err))
+        return fail(err);
+    const QString lostPath = parser.isSet(QStringLiteral("lost")) ? parser.value(QStringLiteral("lost"))
+                                                                  : args.first() + QStringLiteral(".lost.json");
+    const auto sc = holes::readLostSidecar(lostPath, &err);
+    if (!sc)
+        return fail(err);
+    holes::Result r;
+    if (!readAll(args.first(), &r.jpeg))
+        return 1;
+    const auto info = jr::probe(r.jpeg, &err);
+    if (!info)
+        return fail(err);
+    if (info->mcusX != sc->mcusX || info->mcusY != sc->mcusY)
+        return fail(QStringLiteral("%1 does not belong to %2: its grid differs").arg(lostPath, args.first()));
+    r.lost = sc->lost, r.mcusX = sc->mcusX;
+    if (opt.fill.chain.contains(holes::FillStrategy::Preview) && opt.place.usePreview) {
+        QByteArray input;
+        QFile f(sc->input);
+        if (f.open(QIODevice::ReadOnly))
+            r.preview = holes::findPreview(f.readAll(), sc->holes, info->width, info->height);
+        else
+            r.log << QStringLiteral("cannot read %1 for its preview").arg(sc->input);
+    }
+    // shortcut: the preview found here is not checked against the picture as
+    // place checks it; place logs whether it was used, which is the check.
+    if (!holes::fillLost(r, opt.fill, &r.error))
+        r.error = r.error.isEmpty() ? QStringLiteral("fill failed") : r.error;
+    printHoles(r, json);
+    return finishHoles(r, verify, output, json);
 }
 
 int cmdSplice(const QStringList &args, const QString &donorPath, qint64 offset, bool keepOwn,
@@ -603,6 +746,9 @@ int main(int argc, char *argv[])
         "  holes <file> [--hole OFF:LEN ...]  repair known lost bytes (zero-filled bad sectors): cut,\n"
         "                                   re-align, re-insert the lost MCUs, DC-correct, fill\n"
         "                                   (holes from --hole, --holes FILE, or FILE.holes.json)\n"
+        "  place <file> [--hole ...] -o OUT  the placement half of holes: OUT keeps the lost MCUs\n"
+        "                                   unfilled and OUT.lost.json lists them\n"
+        "  fill <placed> --fill a,b -o OUT  the fill half: fill the lost MCUs OUT.lost.json lists\n"
         "  splice <file|folder> --donor D   transplant a donor header (STOP/Djvu files: data\n"
         "                                   resumes at 150 KiB unless --offset says otherwise)\n"
         "  carve <file> -o <folder>         every complete JPEG inside any file\n"
@@ -622,7 +768,7 @@ int main(int argc, char *argv[])
     QCommandLineOption donorTablesOpt(QStringLiteral("donor-tables"), QStringLiteral("splice: use only the donor's tables, not the file's own surviving ones."));
     QCommandLineOption holeOpt(QStringLiteral("hole"), QStringLiteral("holes: a lost byte range OFFSET:LENGTH (repeatable)."), QStringLiteral("off:len"));
     QCommandLineOption holesOpt(QStringLiteral("holes"), QStringLiteral("holes: sidecar JSON {\"holes\": [[off, len], ...]}."), QStringLiteral("file"));
-    QCommandLineOption noFillOpt(QStringLiteral("no-fill"), QStringLiteral("holes: leave the re-inserted MCUs unfilled."));
+    QCommandLineOption noFillOpt(QStringLiteral("no-fill"), QStringLiteral("holes: leave the re-inserted MCUs unfilled (as --fill none)."));
     QCommandLineOption noPreviewOpt(QStringLiteral("no-preview"),
                                     QStringLiteral("holes: ignore the embedded preview (Exif thumbnail)."));
     QCommandLineOption cuesOpt(QStringLiteral("cues"),
@@ -630,9 +776,23 @@ int main(int argc, char *argv[])
                                               "(level, breaks, wrap, bits, preview: default 1; search=1 lets the preview "
                                               "judge every count)."),
                                QStringLiteral("name=w,..."));
+    QCommandLineOption passesOpt(QStringLiteral("passes"),
+                                 QStringLiteral("holes, place: the passes after the first, e.g. joint=0,refine=0,gain=0.7 "
+                                                "(gain: the share a change must lower the cost to, default 0.8)."),
+                                 QStringLiteral("name=v,..."));
+    QCommandLineOption fillOpt(QStringLiteral("fill"),
+                               QStringLiteral("holes, fill: what fills the lost MCUs, in order, each taking what it can: "
+                                              "preview, reference, lama, interpolate, none (default preview,interpolate)."),
+                               QStringLiteral("a,b,..."));
+    QCommandLineOption referenceOpt(QStringLiteral("reference"), QStringLiteral("holes, fill: another copy of the picture, for --fill reference."), QStringLiteral("file"));
+    QCommandLineOption referenceOffsetOpt(QStringLiteral("reference-offset"), QStringLiteral("holes, fill: where the reference sits, in MCUs."), QStringLiteral("x,y"));
+    QCommandLineOption lamaModelOpt(QStringLiteral("lama-model"), QStringLiteral("holes, fill: the LaMa model file (default: where the app downloads it)."), QStringLiteral("file"));
+    QCommandLineOption lamaGpuOpt(QStringLiteral("lama-gpu"), QStringLiteral("holes, fill: run the model on the graphics card."));
+    QCommandLineOption turnsOpt(QStringLiteral("turns"), QStringLiteral("holes, fill: quarter turns clockwise that stand the picture upright, for the model."), QStringLiteral("n"));
+    QCommandLineOption lostOpt(QStringLiteral("lost"), QStringLiteral("fill: the lost-MCU sidecar (default FILE.lost.json)."), QStringLiteral("file"));
     QCommandLineOption verifyOpt(QStringLiteral("verify"), QStringLiteral("holes: test aid, compare the kept MCUs with this intact original."), QStringLiteral("file"));
     QCommandLineOption repeatOpt(QStringLiteral("repeat"), QStringLiteral("bench: runs per stage (default 5)."), QStringLiteral("n"), QStringLiteral("5"));
-    parser.addOptions({jsonOpt, outOpt, csvOpt, reportOpt, mcuOpt, byteOpt, donorOpt, offsetOpt, donorTablesOpt, repeatOpt, holeOpt, holesOpt, noFillOpt, noPreviewOpt, cuesOpt, verifyOpt});
+    parser.addOptions({jsonOpt, outOpt, csvOpt, reportOpt, mcuOpt, byteOpt, donorOpt, offsetOpt, donorTablesOpt, repeatOpt, holeOpt, holesOpt, noFillOpt, noPreviewOpt, cuesOpt, passesOpt, fillOpt, referenceOpt, referenceOffsetOpt, lamaModelOpt, lamaGpuOpt, turnsOpt, lostOpt, verifyOpt});
     parser.process(app);
 
     QStringList args = parser.positionalArguments();
@@ -652,7 +812,11 @@ int main(int argc, char *argv[])
         return cmdResync(args, parser.isSet(mcuOpt) ? parser.value(mcuOpt).toLongLong() : -1,
                          parser.isSet(byteOpt) ? parser.value(byteOpt).toLongLong() : -1, output, json);
     if (command == QLatin1String("holes"))
-        return cmdHoles(args, parser.values(holeOpt), parser.value(holesOpt), parser.isSet(noFillOpt), parser.isSet(noPreviewOpt), parser.value(cuesOpt), parser.value(verifyOpt), output, json);
+        return cmdHoles(args, parser, false, parser.value(verifyOpt), output, json);
+    if (command == QLatin1String("place"))
+        return cmdHoles(args, parser, true, parser.value(verifyOpt), output, json);
+    if (command == QLatin1String("fill"))
+        return cmdFill(args, parser, parser.value(verifyOpt), output, json);
     if (command == QLatin1String("splice"))
         return cmdSplice(args, parser.value(donorOpt),
                          parser.isSet(offsetOpt) ? parser.value(offsetOpt).toLongLong() : -1,

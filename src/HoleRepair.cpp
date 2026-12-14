@@ -15,10 +15,12 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <numeric>
 
+#include "AiFill.h"
 #include "DctEdge.h"
 #include "JpegRepair.h"
 #include "JpegStructure.h"
@@ -43,7 +45,6 @@ constexpr int kMaxRefineMoves = 50;  // run shifts the second pass makes at most
 constexpr int kMaxRefineRun = 30;    // holes one run shift may span
 constexpr double kSearchMargin = 1.5; // the preview search: how clearly its best match must stand out
 constexpr double kRowTie = 1e-6;     // joint rows: cost per row moved, so that a tie keeps the first pass's count
-constexpr double kRefineGain = 0.8;  // a run shift must lower its cost below this share
 constexpr qsizetype kMergeGap = 512; // bytes between holes below which they are one
 
 double median(QVector<double> v)
@@ -721,18 +722,12 @@ QVector<std::array<float, 3>> previewGrid(const QImage &img, QRectF region, cons
     return out;
 }
 
-struct Preview {
-    QImage image;  // RGB888
-    QRectF region; // the part of the frame it shows, in the frame's pixels
-    bool isNull() const { return image.isNull(); }
-};
-
 // The largest embedded JPEG (Exif thumbnail, maker-note preview, MPF image)
 // that no hole touches. One of another shape than the frame is either padded
 // with black bars (cropped off) or shows the frame's middle (phones cut a
 // 16:9 photo down to a 4:3 thumbnail). Whether it really shows this picture
 // is for the caller to check.
-Preview findPreview(const QByteArray &jpeg, const QVector<Hole> &holes, int width, int height)
+Preview locatePreview(const QByteArray &jpeg, const QVector<Hole> &holes, int width, int height)
 {
     Preview best;
     if (width <= 0 || height <= 0)
@@ -975,7 +970,7 @@ struct PreviewSource {
     QVector<Hole> holes;
 };
 
-Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const Options &opt, const PreviewSource &pvSrc)
+Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const PlaceOptions &opt, const PreviewSource &pvSrc)
 {
     // A hole broke the header's segment chain, but its own tables survive
     // after it: repair the file rebuilt from there, which drops only what lay
@@ -1281,7 +1276,7 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const Options &op
             L.src[x] = x, L.seg[x] = 0;
     }
     bool pvUnverified = false;
-    Preview preview = pvSrc.bytes.isEmpty() ? Preview{} : findPreview(pvSrc.bytes, pvSrc.holes, info0->width, info0->height);
+    Preview preview = pvSrc.bytes.isEmpty() ? Preview{} : locatePreview(pvSrc.bytes, pvSrc.holes, info0->width, info0->height);
     if (!preview.isNull()) {
         L.pv = previewGrid(preview.image, preview.region, L.info);
         L.lv.resize(int(L.cf.info().mcuCount()));
@@ -1335,7 +1330,7 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const Options &op
                            .arg(preview.image.height())
                            .arg(pvUnverified ? tr("to be checked") : QString::number(corr, 'f', 2))
                            .arg(preview.region == QRectF(0, 0, info0->width, info0->height)
-                                    ? tr(" and to fill")
+                                    ? QString()
                                     : tr(" (it shows only the frame's middle)"));
         }
     }
@@ -1476,7 +1471,7 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const Options &op
     // scores. Each count is scored where the first pass put its lost run:
     // shifting the rows above by whole rows barely changes its cues.
     QVector<int> joined(k, 0);
-    for (int a = 0; a < k; ++a) {
+    for (int a = 0; a < k && opt.joint; ++a) {
         if (R > 0 ? gFirst[a] != a || gFirst[a] == gLast[a] : a > 0)
             continue;
         const int b = R > 0 ? gLast[a] : k - 1;
@@ -1590,7 +1585,7 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const Options &op
             nowCost += std::log(colAt(i, lost[i]))
                 + std::log(bitsFactor(Li, bitError(Li, lostAt[i], segCut[i + 1], segLen[i + 1], plans[i].cutBits, lost[i])));
         }
-        if (bestUsed < 0 || std::exp(bestCost - nowCost) >= kRefineGain)
+        if (bestUsed < 0 || std::exp(bestCost - nowCost) >= opt.refineGain)
             continue;
         QVector<int> counts(b - a + 1);
         counts[b - a] = budget - bestUsed;
@@ -1698,7 +1693,7 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const Options &op
             }
             return {n ? sum / n : 0, n};
         };
-        for (int a = 0; a < k; ++a) {
+        for (int a = 0; a < k && opt.refine; ++a) {
             if (R > 0 ? gFirst[a] != a || gFirst[a] == gLast[a] : a > 0)
                 continue;
             const int b = R > 0 ? gLast[a] : k - 1;
@@ -1724,7 +1719,7 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const Options &op
                 const auto bitsAt = [&](int i, int pos, int M) {
                     return bitsFactor(L, bitError(L, pos, segCut[i + 1], segLen[i + 1], plans[i].cutBits, M));
                 };
-                double best = kRefineGain;
+                double best = opt.refineGain;
                 int bi = -1, bj = -1, bk = 0;
                 for (int i = a; i < b; ++i) {
                     // Its own best counts, each give or take two (a count is often
@@ -1912,49 +1907,217 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const Options &op
         }
     }
     res.lost = QByteArray(total, 0);
-    int maskCount = 0;
     for (int x = 0; x < total; ++x)
-        if (L.src[x] < 0) {
-            res.lost[x] = 1;
-            ++maskCount;
-        }
+        res.lost[x] = L.src[x] < 0 ? 1 : 0;
     auto stage1 = jr::apply(cut, ops, &res.error);
     if (!stage1)
         return res;
     res.jpeg = *stage1;
-
-    if (opt.fill && maskCount > 0) {
-        const auto info1 = jr::probe(res.jpeg, &res.error);
-        if (!info1)
-            return res;
-        std::optional<jr::Op> op;
-        const bool whole = !preview.isNull() && preview.region == QRectF(0, 0, info0->width, info0->height);
-        if (whole) {
-            const auto aligned = fill::align(preview.image, *info1, &res.error);
-            if (!aligned)
-                return res;
-            op = fill::build(res.jpeg, *info1, *aligned, res.lost, fill::planFor(res.lost, *info1), {0, 0}, &res.error);
-        } else
-            op = fillOp(res.jpeg, *info1, res.lost, maskCount, &res.error);
-        if (!op)
-            return res;
-        auto stage2 = jr::apply(res.jpeg, {*op}, &res.error);
-        if (!stage2)
-            return res;
-        res.jpeg = *stage2;
-        res.filledMcus = maskCount;
-        res.log << (!whole ? tr("filled %1 MCUs by interpolating between the rows above and below")
-                                     : tr("filled %1 MCUs from the embedded preview"))
-                       .arg(maskCount);
-    }
+    res.preview = preview;
     return res;
+}
+
+// `left` with the MCUs whose pixels lie wholly inside `region` (the frame's
+// part a preview shows) kept, the rest cleared.
+QByteArray insideRegion(const QByteArray &left, const jr::Info &info, QRectF region)
+{
+    QByteArray out = left;
+    for (int m = 0; m < out.size(); ++m) {
+        const QRectF mcu(m % info.mcusX * info.mcuWidth, m / info.mcusX * info.mcuHeight, info.mcuWidth, info.mcuHeight);
+        if (!region.contains(mcu.intersected(QRectF(0, 0, info.width, info.height))))
+            out[m] = 0;
+    }
+    return out;
+}
+
+// The preview laid over the whole frame where it shows it (black elsewhere,
+// which nothing reads: only MCUs inside the region are filled from it).
+QImage previewCanvas(const Preview &preview, const jr::Info &info)
+{
+    if (preview.region == QRectF(0, 0, info.width, info.height))
+        return preview.image;
+    const QRect r = preview.region.toAlignedRect().intersected(QRect(0, 0, info.width, info.height));
+    const QImage scaled = preview.image.scaled(r.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                              .convertToFormat(QImage::Format_RGB888);
+    QImage canvas(info.width, info.height, QImage::Format_RGB888);
+    canvas.fill(Qt::black);
+    for (int y = 0; y < scaled.height(); ++y)
+        std::memcpy(canvas.scanLine(r.y() + y) + 3 * r.x(), scaled.constScanLine(y), size_t(3 * scaled.width()));
+    return canvas;
 }
 
 } // namespace
 
-Result repair(const QByteArray &jpeg, QVector<Hole> holes, const Options &options)
+Result place(const QByteArray &jpeg, QVector<Hole> holes, const PlaceOptions &options)
 {
     return repairImpl(jpeg, holes, options, options.usePreview ? PreviewSource{jpeg, holes} : PreviewSource{});
+}
+
+Preview findPreview(const QByteArray &jpeg, const QVector<Hole> &holes, int width, int height)
+{
+    return locatePreview(jpeg, holes, width, height);
+}
+
+bool fillLost(Result &placed, const FillOptions &options, QString *error)
+{
+    QByteArray left = placed.lost;
+    const auto count = [](const QByteArray &m) { return int(std::count(m.begin(), m.end(), char(1))); };
+    for (const FillStrategy how : options.chain) {
+        const int n = count(left);
+        if (n == 0)
+            break;
+        const auto info = jr::probe(placed.jpeg, error);
+        if (!info)
+            return false;
+        QByteArray mask = left;
+        std::optional<jr::Op> op;
+        QString what;
+        switch (how) {
+        case FillStrategy::None:
+            continue;
+        case FillStrategy::Interpolate:
+            op = fillOp(placed.jpeg, *info, mask, n, error);
+            what = tr("by interpolating between the rows above and below");
+            break;
+        case FillStrategy::Preview: {
+            if (placed.preview.isNull()) {
+                placed.log << tr("no preview to fill from");
+                continue;
+            }
+            mask = insideRegion(left, *info, placed.preview.region);
+            if (count(mask) == 0)
+                continue;
+            const auto aligned = fill::align(previewCanvas(placed.preview, *info), *info, error);
+            if (!aligned)
+                return false;
+            op = fill::build(placed.jpeg, *info, *aligned, mask, fill::planFor(mask, *info), {0, 0}, error);
+            what = tr("from the embedded preview");
+            break;
+        }
+        case FillStrategy::Reference: {
+            QImage ref(options.referencePath);
+            if (ref.isNull()) {
+                if (error)
+                    *error = tr("Cannot read the reference picture %1.").arg(options.referencePath);
+                return false;
+            }
+            const auto aligned = fill::align(ref.convertToFormat(QImage::Format_RGB888), *info, error);
+            if (!aligned)
+                return false;
+            op = fill::build(placed.jpeg, *info, *aligned, mask, fill::planFor(mask, *info), options.referenceOffset,
+                             error);
+            what = tr("from the reference picture");
+            break;
+        }
+        case FillStrategy::Lama: {
+            QString why;
+            aifill::Settings s;
+            s.lamaModelPath = options.lamaModelPath;
+            s.lamaUseGpu = options.lamaGpu;
+            const auto provider = aifill::makeLamaProvider(s);
+            if (!aifill::localModelSupported(&why) || !provider->available(&why)) {
+                if (error)
+                    *error = tr("The local model cannot run: %1").arg(why);
+                return false;
+            }
+            const auto rgb = jr::decodeRgb(placed.jpeg, error);
+            if (!rgb)
+                return false;
+            const auto made = aifill::run(*provider, *rgb, mask, *info, QString(), options.quarterTurns,
+                                          options.progress, [] { return false; }, error);
+            if (!made)
+                return false;
+            const auto aligned = fill::align(made->image, *info, error);
+            if (!aligned)
+                return false;
+            op = fill::build(placed.jpeg, *info, *aligned, mask, fill::planFor(mask, *info), {0, 0}, error);
+            what = tr("with the local model (made up, not recovered)");
+            break;
+        }
+        }
+        if (!op)
+            return false;
+        const auto filled = jr::apply(placed.jpeg, {*op}, error);
+        if (!filled)
+            return false;
+        placed.jpeg = *filled;
+        const int done = count(mask);
+        placed.filledMcus += done;
+        for (int m = 0; m < left.size(); ++m)
+            if (mask[m])
+                left[m] = 0;
+        placed.log << tr("filled %1 MCUs %2").arg(done).arg(what);
+    }
+    return true;
+}
+
+Result repair(const QByteArray &jpeg, QVector<Hole> holes, const Options &options)
+{
+    Result r = place(jpeg, holes, options.place);
+    if (r.ok() && options.doFill)
+        fillLost(r, options.fill, &r.error);
+    return r;
+}
+
+bool writeLostSidecar(const QString &path, const LostSidecar &sc, QString *error)
+{
+    QJsonArray holesOut, runs;
+    for (const Hole &h : sc.holes)
+        holesOut.append(QJsonArray{double(h.offset), double(h.length)});
+    for (int m = 0; m < sc.lost.size();) {
+        if (!sc.lost[m]) {
+            ++m;
+            continue;
+        }
+        int n = 1;
+        while (m + n < sc.lost.size() && sc.lost[m + n])
+            ++n;
+        runs.append(QJsonArray{m, n});
+        m += n;
+    }
+    const QJsonObject o{{QStringLiteral("version"), 1},       {QStringLiteral("input"), sc.input},
+                        {QStringLiteral("holes"), holesOut},  {QStringLiteral("mcusX"), sc.mcusX},
+                        {QStringLiteral("mcusY"), sc.mcusY},  {QStringLiteral("lost"), runs}};
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly) || f.write(QJsonDocument(o).toJson()) < 0) {
+        if (error)
+            *error = tr("Cannot write %1: %2").arg(path, f.errorString());
+        return false;
+    }
+    return true;
+}
+
+std::optional<LostSidecar> readLostSidecar(const QString &path, QString *error)
+{
+    QFile f(path);
+    const auto bad = [&](const QString &why) -> std::optional<LostSidecar> {
+        if (error)
+            *error = tr("%1: %2").arg(path, why);
+        return std::nullopt;
+    };
+    if (!f.open(QIODevice::ReadOnly))
+        return bad(f.errorString());
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    if (o.value(QStringLiteral("version")).toInt() != 1)
+        return bad(tr("not a lost-MCU sidecar (version 1)"));
+    LostSidecar sc;
+    sc.input = o.value(QStringLiteral("input")).toString();
+    sc.mcusX = o.value(QStringLiteral("mcusX")).toInt();
+    sc.mcusY = o.value(QStringLiteral("mcusY")).toInt();
+    if (sc.mcusX <= 0 || sc.mcusY <= 0 || qint64(sc.mcusX) * sc.mcusY > (1 << 26))
+        return bad(tr("bad grid size"));
+    for (const QJsonValue &v : o.value(QStringLiteral("holes")).toArray()) {
+        const QJsonArray h = v.toArray();
+        sc.holes.append({qsizetype(h.at(0).toDouble()), qsizetype(h.at(1).toDouble())});
+    }
+    sc.lost = QByteArray(sc.mcusX * sc.mcusY, 0);
+    for (const QJsonValue &v : o.value(QStringLiteral("lost")).toArray()) {
+        const int m = v.toArray().at(0).toInt(-1), n = v.toArray().at(1).toInt(-1);
+        if (m < 0 || n < 0 || m + n > sc.lost.size())
+            return bad(tr("a lost run lies outside the grid"));
+        std::fill(sc.lost.begin() + m, sc.lost.begin() + m + n, char(1));
+    }
+    return sc;
 }
 
 std::optional<Comparison> compare(const Result &repaired, const QByteArray &original, QString *error)
