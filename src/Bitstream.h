@@ -35,6 +35,7 @@ enum Anomaly : quint8 {
     RestartMissing = 16, // no restart marker where the interval said one goes
     Truncated = 32,     // the data ran out
     ValueRange = 64,    // a coefficient magnitude no 8-bit encoder produces
+    ShortInterval = 128, // a restart marker before the interval's MCUs were all there: this one has no data
 };
 
 struct McuRecord {

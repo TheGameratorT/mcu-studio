@@ -1034,6 +1034,40 @@ private slots:
         QCOMPARE(coefBytes(*restored), coefBytes(jpeg));
     }
 
+    // An interval cuts made short (two here, each padding again): the map,
+    // like libjpeg, gives its missing MCUs no data and picks up after the
+    // marker where the next interval starts, so every MCU after it keeps its
+    // index.
+    void mapShortRestartInterval()
+    {
+        Spec s;
+        s.restartInterval = 64;
+        const QByteArray jpeg = testutil::make(s);
+        const bitstream::Map m = bitstream::map(jpeg);
+        QCOMPARE(m.firstAnomaly, -1);
+        QByteArray cut = jpeg;
+        for (const int from : {40, 10}) { // the later first, so the earlier keeps its place
+            int bits = 0;
+            for (int i = from; i < from + 10; ++i)
+                bits += m.mcus[i].bits;
+            const auto next = bitstream::deleteBits(cut, m.mcus[from].bitPos, bits);
+            QVERIFY(next);
+            cut = *next;
+        }
+        const bitstream::Map c = bitstream::map(cut);
+        QCOMPARE(c.mcus.size(), m.mcus.size());
+        for (int i = 0; i < 44; ++i)
+            QCOMPARE(c.mcus[i].bits, m.mcus[i < 10 ? i : i < 30 ? i + 10 : i + 20].bits);
+        for (int i = 44; i < 64; ++i) {
+            QCOMPARE(c.mcus[i].bits, 0);
+            QCOMPARE(int(c.mcus[i].anomalies), int(bitstream::ShortInterval));
+        }
+        QCOMPARE(c.firstAnomaly, 44);
+        QCOMPARE(c.anomalyCount, 20);
+        for (int i = 64; i < m.mcus.size(); ++i)
+            QCOMPARE(c.mcus[i].bits, m.mcus[i].bits);
+    }
+
     void resyncFindsInsertedBits_data()
     {
         QTest::addColumn<int>("bits");

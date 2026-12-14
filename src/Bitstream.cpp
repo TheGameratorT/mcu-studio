@@ -456,6 +456,25 @@ bool rstInside(const Raw &raw, const Reader &r, qint64 from, qint64 to)
     return next >= 0 && qint64(next) * 8 < pt && qint64(next) * 8 > pf;
 }
 
+// Whether no MCU lies between `pos` and the next restart marker: nothing but
+// ones there (no Huffman code is all ones, so they are padding: an encoder's
+// up to 7, and up to 7 more for each cut that slid the interval back), or too
+// few bits for a whole MCU (two per block, a DC code and an end of block, and
+// fewer than 16), as when damage left the last MCU before them a bit off.
+bool padsToRestart(const Raw &raw, qint64 pos, int blocksPerMcu)
+{
+    const qsizetype next = raw.nextRst(qsizetype(pos >> 3));
+    const qint64 gap = qint64(next) * 8 - pos;
+    if (next < 0 || gap < 0 || gap > 1024)
+        return false;
+    if (gap < std::min(16, 2 * blocksPerMcu))
+        return true;
+    for (qint64 p = pos; p < qint64(next) * 8; ++p)
+        if (!((uchar(raw.bytes.at(qsizetype(p >> 3))) >> (7 - (p & 7))) & 1))
+            return false;
+    return true;
+}
+
 qint64 fileBitPos(const Raw &raw, qint64 physicalBit)
 {
     const qsizetype byte = qsizetype(physicalBit >> 3);
@@ -493,6 +512,8 @@ QString describe(quint8 a)
         out << tr("data ran out");
     if (a & ValueRange)
         out << tr("value out of range");
+    if (a & ShortInterval)
+        out << tr("restart marker before the interval's end");
     return out.join(QStringLiteral(", "));
 }
 
@@ -539,6 +560,26 @@ Map map(const QByteArray &jpeg)
                 pending |= RestartOrder;
             }
             expectedRst = (expectedRst + 1) & 7;
+        }
+        // A restart marker before the interval's MCUs are all there, with no
+        // whole MCU left ahead of it (a cut took some): as libjpeg does, the
+        // rest of the interval gets no data, and decoding goes on after the
+        // marker with the next interval, so the MCUs keep their places.
+        if (st.restartInterval > 0 && m % st.restartInterval != 0 && padsToRestart(raw, r.pos, st.blocksPerMcu)) {
+            const int end = std::min(total, (m / st.restartInterval + 1) * st.restartInterval);
+            r.pos = qint64(raw.nextRst(qsizetype(r.pos >> 3))) * 8; // onto the marker, past the padding
+            for (; m < end; ++m) {
+                McuRecord t;
+                t.bitPos = fileBitPos(raw, r.pos);
+                t.anomalies = ShortInterval | pending;
+                pending = 0;
+                out.mcus.append(t);
+                ++out.anomalyCount;
+                if (out.firstAnomaly < 0)
+                    out.firstAnomaly = m;
+            }
+            --m;
+            continue;
         }
         McuRecord rec;
         const qint64 start = r.pos;
