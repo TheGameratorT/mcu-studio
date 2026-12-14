@@ -35,6 +35,7 @@ enum Anomaly : quint8 {
     RestartMissing = 16, // no restart marker where the interval said one goes
     Truncated = 32,     // the data ran out
     ValueRange = 64,    // a coefficient magnitude no 8-bit encoder produces
+    ShortInterval = 128, // a restart marker before the interval's MCUs were all there: this one has no data
 };
 
 struct McuRecord {
@@ -83,6 +84,12 @@ QString describe(quint8 anomalies);
 // `bitPos` is not inside a scan's data.
 std::optional<QByteArray> deleteBits(const QByteArray &jpeg, qint64 bitPos, int count,
                                      QString *error = nullptr);
+// Deletes like deleteBits, then puts `markers` restart markers at `bitPos`,
+// numbered from `firstNumber` (mod 8): the interval before ends there, padded,
+// and the bits after start a new one. For a hole that swallowed markers: the
+// intervals it lost come back empty, and the data after it lands in its own.
+std::optional<QByteArray> cutWithMarkers(const QByteArray &jpeg, qint64 bitPos, int count, int markers,
+                                         int firstNumber, QString *error = nullptr);
 // Inserts `count` bits of value `bit` (0 or 1) at `bitPos`.
 std::optional<QByteArray> insertBits(const QByteArray &jpeg, qint64 bitPos, int count, int bit = 0,
                                      QString *error = nullptr);
@@ -125,5 +132,62 @@ struct Candidate {
 // clean MCUs, then the smallest edit); the do-nothing candidate is included.
 QVector<Candidate> searchResync(const QByteArray &jpeg, qint64 bitPos, int maxBits = 64,
                                 int maxBytes = 2048, int window = 400);
+
+
+// ---------------------------------------------------------------------------
+// Known holes
+// ---------------------------------------------------------------------------
+
+// A stretch of the file whose bytes are known to be lost (a bad sector in a
+// disk image, zero-filled by the recovery tool). Unlike inserted garbage, lost
+// data cannot be cut out to restore the stream: the MCUs it held are gone.
+// What can be found exactly is where the MCU the hole broke starts, and the
+// bit where the next intact MCU starts after it; cutting between the two
+// leaves a stream that decodes, short of the lost MCUs. How many those were
+// is decided over the picture (holes::repair), unless restart markers pin it.
+struct HolePlan {
+    QString error;          // empty when the plan is usable
+    int m0 = -1;            // the MCU the hole broke: its index, or its count from originBit when one was given
+    qint64 cutFrom = 0;     // file bit position: MCU m0's start
+    qint64 cutBits = 0;     // unstuffed bits to delete from cutFrom
+    int skipBits = 0;       // of those, the broken MCU's remainder after the hole
+    qint64 resumeBit = -1;  // file bit position where the data resumes (a true MCU boundary, give or take a
+                            // few MCUs of garbage: see holes::repair)
+    int tailMcus = 0;       // MCUs from there to the next hole, the next restart marker or the end
+    int segmentEnd = 0;     // with restart markers: the MCU index the interval ends at
+    int missing = 0;        // with restart markers, or a hole running to the end: MCUs lost
+    int candidates = 0;     // bit offsets whose tail decoded cleanly
+    // With restart markers: how many the hole swallowed, at least (their
+    // numbers repeat every 8, so it may have been 8, 16, ... more), and the
+    // interval the MCU m0 lies in, counted along the markers left. -1 when no
+    // marker follows: the tail (if any) is in the last interval.
+    int swallowed = 0;
+    int interval = 0;
+    int markers = 0; // restart markers left in the scan
+    int m0InInterval = 0; // m0's offset into the interval of the last marker before it: R if the hole took m0's own
+    bool ok() const { return error.isEmpty(); }
+};
+
+// Plans the cut of one known hole [holeStart, holeStart + holeLen) (file byte
+// offsets). `originBit`, if given, is a true MCU boundary before the hole to
+// count MCUs from (an earlier hole's resumeBit), since the map from the scan's
+// start runs through that hole's zeros and need not be in step after them.
+// `stopByte` is where the next hole starts: the tail has to decode cleanly up
+// to there, else to the end. Tries every bit offset up to `maxSkipBits` past
+// the hole as the next MCU start and keeps the earliest one other decodes run
+// into. Restart markers override both: the map is exact with them, and the
+// tail ends at the next marker.
+struct McuBits {
+    qint64 bitPos = 0; // file byte offset * 8 + bit
+    int bits = 0;
+};
+// With restart markers: the MCUs of each interval present in the scan (the
+// first from the scan's start, then one per marker left), decoded from its
+// start up to the first anomaly or the next marker. Lenient: damage in one
+// interval does not throw the others off, unlike the map.
+QVector<QVector<McuBits>> intervalBits(const QByteArray &jpeg);
+
+HolePlan planHole(const QByteArray &jpeg, qsizetype holeStart, qsizetype holeLen, qint64 originBit = -1,
+                  qsizetype stopByte = -1, int maxSkipBits = 16384);
 
 } // namespace bitstream

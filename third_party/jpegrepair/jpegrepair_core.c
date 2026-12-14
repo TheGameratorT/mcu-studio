@@ -747,6 +747,8 @@ int jr_coefs_write(const jr_coefs *c, const uint8_t *src, size_t src_len,
     dstinfo.comp_info[ci].quant_tbl_no = ci;
   }
   dstinfo.optimize_coding = TRUE;
+  /* A progressive source stays progressive. */
+  if (srcinfo.progressive_mode) jpeg_simple_progression(&dstinfo);
 #ifdef C_ARITH_CODING_SUPPORTED
   if (srcinfo.arith_code) {
     dstinfo.arith_code = TRUE;
@@ -988,6 +990,60 @@ int jr_read_mcus(const uint8_t *in, size_t in_len, int row, int col, int count,
   return rc;
 }
 
+/* Four-component files (CMYK, or YCCK, which libjpeg turns into CMYK both
+   ways) are worked on as RGB like every other file. Photoshop, which writes
+   nearly all of them, stores the inks inverted and says so with its Adobe
+   marker; without one, plain values are assumed. The conversion is the naive
+   one (no color profile): what goes in is filled-in pixels, which only have
+   to match their surroundings. */
+static int jr_is_cmyk(const struct jpeg_decompress_struct *c) {
+  return c->num_components == 4 &&
+         (c->jpeg_color_space == JCS_CMYK || c->jpeg_color_space == JCS_YCCK);
+}
+
+static void jr_cmyk_to_rgb(const uint8_t *cmyk, uint8_t *rgb, size_t n, int inverted) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    const unsigned c = inverted ? cmyk[i * 4] : 255u - cmyk[i * 4];
+    const unsigned m = inverted ? cmyk[i * 4 + 1] : 255u - cmyk[i * 4 + 1];
+    const unsigned y = inverted ? cmyk[i * 4 + 2] : 255u - cmyk[i * 4 + 2];
+    const unsigned k = inverted ? cmyk[i * 4 + 3] : 255u - cmyk[i * 4 + 3];
+    /* here every value is 255 minus the ink: R = (1 - C)(1 - K) */
+    rgb[i * 3] = (uint8_t)((c * k + 127) / 255);
+    rgb[i * 3 + 1] = (uint8_t)((m * k + 127) / 255);
+    rgb[i * 3 + 2] = (uint8_t)((y * k + 127) / 255);
+  }
+}
+
+static void jr_rgb_to_cmyk(const uint8_t *rgb, uint8_t *cmyk, size_t n, int inverted) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    const unsigned r = rgb[i * 3], g = rgb[i * 3 + 1], b = rgb[i * 3 + 2];
+    const unsigned k = r > g ? (r > b ? r : b) : (g > b ? g : b); /* 255 - K */
+    unsigned v[4];
+    int j;
+    v[0] = k ? (r * 255 + k / 2) / k : 255;
+    v[1] = k ? (g * 255 + k / 2) / k : 255;
+    v[2] = k ? (b * 255 + k / 2) / k : 255;
+    v[3] = k;
+    for (j = 0; j < 4; j++)
+      cmyk[i * 4 + j] = (uint8_t)(inverted ? v[j] : 255u - v[j]);
+  }
+}
+
+static void jr_rgb_to_ycbcr(uint8_t *px, size_t n) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    const double r = px[i * 3], g = px[i * 3 + 1], b = px[i * 3 + 2];
+    const double y = 0.299 * r + 0.587 * g + 0.114 * b;
+    const double cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    const double cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    px[i * 3] = (uint8_t)(y < 0 ? 0 : y > 255 ? 255 : y + 0.5);
+    px[i * 3 + 1] = (uint8_t)(cb < 0 ? 0 : cb > 255 ? 255 : cb + 0.5);
+    px[i * 3 + 2] = (uint8_t)(cr < 0 ? 0 : cr > 255 ? 255 : cr + 0.5);
+  }
+}
+
 int jr_quantize_patch(const uint8_t *ref, size_t ref_len,
                       const uint8_t *rgb, int width, int height,
                       int16_t **out, size_t *out_count,
@@ -997,10 +1053,12 @@ int jr_quantize_patch(const uint8_t *ref, size_t ref_len,
   struct jpeg_compress_struct dstinfo;
   struct jr_error_mgr jerr;
   unsigned char *volatile tmpbuf = NULL;
+  uint8_t *volatile cmyk = NULL;
   unsigned long tmpsize = 0;
   jr_info info;
   jr_coefs *tmp = NULL;
   volatile int ref_live = 0, dst_live = 0;
+  int four = 0;
   size_t n;
 
   if (!ref || ref_len == 0 || !rgb || width <= 0 || height <= 0 || !out || !out_count) {
@@ -1018,6 +1076,7 @@ int jr_quantize_patch(const uint8_t *ref, size_t ref_len,
     if (dst_live) jpeg_destroy_compress(&dstinfo);
     if (ref_live) jpeg_destroy_decompress(&refinfo);
     free(tmpbuf);
+    free(cmyk);
     return -1;
   }
 
@@ -1029,10 +1088,15 @@ int jr_quantize_patch(const uint8_t *ref, size_t ref_len,
 
   /* Everything the patch has to agree with is decided here, before any work:
      it is written in the destination's own currency or not at all. */
-  if (refinfo.num_components != 3 || refinfo.jpeg_color_space != JCS_YCbCr) {
+  /* RGB pixels go into any of: grayscale, YCbCr or RGB (libjpeg converts
+     those itself), CMYK or YCCK (converted here first). */
+  four = jr_is_cmyk(&refinfo);
+  if (!four && !(refinfo.num_components == 1 && refinfo.jpeg_color_space == JCS_GRAYSCALE) &&
+      !(refinfo.num_components == 3 &&
+        (refinfo.jpeg_color_space == JCS_YCbCr || refinfo.jpeg_color_space == JCS_RGB))) {
     jr_set_err(err, err_len,
-               "This file does not store the usual three YCbCr components, so "
-               "pixels cannot be quantized into it.");
+               "This file stores %d color component(s) in a color space this tool "
+               "cannot quantize pixels into.", refinfo.num_components);
     jpeg_destroy_decompress(&refinfo);
     return -1;
   }
@@ -1061,8 +1125,18 @@ int jr_quantize_patch(const uint8_t *ref, size_t ref_len,
   jpeg_copy_critical_parameters(&refinfo, &dstinfo);
   dstinfo.image_width = (JDIMENSION)width;
   dstinfo.image_height = (JDIMENSION)height;
-  dstinfo.input_components = 3;
-  dstinfo.in_color_space = JCS_RGB;
+  dstinfo.input_components = four ? 4 : 3;
+  dstinfo.in_color_space = four ? JCS_CMYK : JCS_RGB;
+  if (four) {
+    cmyk = (uint8_t *)malloc((size_t)width * (size_t)height * 4);
+    if (!cmyk) {
+      jr_set_err(err, err_len, "Out of memory quantizing a %dx%d patch.", width, height);
+      jpeg_destroy_compress(&dstinfo);
+      jpeg_destroy_decompress(&refinfo);
+      return -1;
+    }
+    jr_rgb_to_cmyk(rgb, cmyk, (size_t)width * (size_t)height, refinfo.saw_Adobe_marker);
+  }
   /* The entropy coding is thrown away below; asking for optimized tables only
      makes sure every coefficient this patch produces has a code at all. */
   dstinfo.optimize_coding = TRUE;
@@ -1071,12 +1145,15 @@ int jr_quantize_patch(const uint8_t *ref, size_t ref_len,
   jpeg_mem_dest(&dstinfo, (unsigned char **)&tmpbuf, &tmpsize);
   jpeg_start_compress(&dstinfo, TRUE);
   while (dstinfo.next_scanline < dstinfo.image_height) {
-    JSAMPROW row = (JSAMPROW)(rgb + (size_t)dstinfo.next_scanline * (size_t)width * 3);
+    JSAMPROW row = four ? (JSAMPROW)(cmyk + (size_t)dstinfo.next_scanline * (size_t)width * 4)
+                        : (JSAMPROW)(rgb + (size_t)dstinfo.next_scanline * (size_t)width * 3);
     jpeg_write_scanlines(&dstinfo, &row, 1);
   }
   jpeg_finish_compress(&dstinfo);
   jpeg_destroy_compress(&dstinfo);
   dst_live = 0;
+  free(cmyk);
+  cmyk = NULL;
   jpeg_destroy_decompress(&refinfo);
   ref_live = 0;
 
@@ -1111,7 +1188,7 @@ int jr_decode(const uint8_t *in, size_t in_len, int ycbcr,
   struct jr_error_mgr jerr;
   uint8_t *volatile buffer = NULL;
   JSAMPROW volatile row = NULL;
-  int gray = 0;
+  int gray = 0, four = 0;
   size_t stride = 0;
 
   if (!in || in_len == 0 || !pixels) {
@@ -1141,9 +1218,11 @@ int jr_decode(const uint8_t *in, size_t in_len, int ycbcr,
   }
 
   gray = (cinfo.num_components == 1);
+  four = jr_is_cmyk(&cinfo);
   /* JCS_YCbCr skips color conversion entirely, so samples come back as the
-     JPEG stored them -- no clipping to the RGB gamut. */
-  cinfo.out_color_space = gray ? JCS_GRAYSCALE : (ycbcr ? JCS_YCbCr : JCS_RGB);
+     JPEG stored them -- no clipping to the RGB gamut. CMYK comes back as
+     CMYK and is converted below. */
+  cinfo.out_color_space = gray ? JCS_GRAYSCALE : four ? JCS_CMYK : (ycbcr ? JCS_YCbCr : JCS_RGB);
 
   jpeg_start_decompress(&cinfo);
 
@@ -1174,6 +1253,10 @@ int jr_decode(const uint8_t *in, size_t in_len, int ycbcr,
         dst[x * 3 + 1] = ycbcr ? 128 : row[x];
         dst[x * 3 + 2] = ycbcr ? 128 : row[x];
       }
+    } else if (four) {
+      jr_cmyk_to_rgb(row, dst, cinfo.output_width, cinfo.saw_Adobe_marker);
+      if (ycbcr)
+        jr_rgb_to_ycbcr(dst, cinfo.output_width);
     } else {
       memcpy(dst, row, stride);
     }

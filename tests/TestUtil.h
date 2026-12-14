@@ -27,6 +27,8 @@ struct Spec {
     bool progressive = false;
     bool optimize = false;
     int seed = 1;
+    int components = 3; // 1: grayscale; 4: YCCK with an Adobe marker (inverted CMYK, as Photoshop writes)
+    bool multiScan = false; // sequential, one scan per component
 };
 
 // Smooth, photograph-like content: broad gradients, a few blobs, mild
@@ -67,22 +69,46 @@ inline QByteArray encode(const QByteArray &rgb, const Spec &s)
     jpeg_mem_dest(&c, &out, &len);
     c.image_width = JDIMENSION(s.width);
     c.image_height = JDIMENSION(s.height);
-    c.input_components = 3;
-    c.in_color_space = JCS_RGB;
+    // Grayscale gets the luma; CMYK gets (R, G, B, 255) as inverted inks, which reads back as the same RGB.
+    QByteArray in = rgb;
+    if (s.components != 3) {
+        in.resize(qsizetype(s.width) * s.height * s.components);
+        for (qsizetype i = 0; i < qsizetype(s.width) * s.height; ++i) {
+            const auto *p = reinterpret_cast<const unsigned char *>(rgb.constData()) + i * 3;
+            auto *q = reinterpret_cast<unsigned char *>(in.data()) + i * s.components;
+            if (s.components == 1)
+                q[0] = (unsigned char)((299 * p[0] + 587 * p[1] + 114 * p[2] + 500) / 1000);
+            else {
+                q[0] = p[0], q[1] = p[1], q[2] = p[2], q[3] = 255;
+            }
+        }
+    }
+    c.input_components = s.components;
+    c.in_color_space = s.components == 1 ? JCS_GRAYSCALE : s.components == 4 ? JCS_CMYK : JCS_RGB;
     jpeg_set_defaults(&c);
+    if (s.components == 4)
+        jpeg_set_colorspace(&c, JCS_YCCK);
     jpeg_set_quality(&c, s.quality, TRUE);
     c.comp_info[0].h_samp_factor = s.h0;
     c.comp_info[0].v_samp_factor = s.v0;
-    c.comp_info[1].h_samp_factor = c.comp_info[1].v_samp_factor = 1;
-    c.comp_info[2].h_samp_factor = c.comp_info[2].v_samp_factor = 1;
+    for (int k = 1; k < s.components; ++k)
+        c.comp_info[k].h_samp_factor = c.comp_info[k].v_samp_factor = k == 3 ? s.h0 : 1;
+    if (s.components == 4)
+        c.comp_info[3].v_samp_factor = s.v0;
     c.restart_interval = unsigned(s.restartInterval);
     c.optimize_coding = s.optimize ? TRUE : FALSE;
     if (s.progressive)
         jpeg_simple_progression(&c);
+    static jpeg_scan_info perComponent[4];
+    if (s.multiScan) {
+        for (int k = 0; k < s.components; ++k)
+            perComponent[k] = jpeg_scan_info{1, {k, 0, 0, 0}, 0, 63, 0, 0};
+        c.scan_info = perComponent;
+        c.num_scans = s.components;
+    }
     jpeg_start_compress(&c, TRUE);
     while (c.next_scanline < c.image_height) {
-        JSAMPROW row = reinterpret_cast<JSAMPROW>(const_cast<char *>(rgb.constData()))
-            + size_t(c.next_scanline) * size_t(s.width) * 3;
+        JSAMPROW row = reinterpret_cast<JSAMPROW>(in.data()) + size_t(c.next_scanline) * size_t(s.width) * size_t(s.components);
         jpeg_write_scanlines(&c, &row, 1);
     }
     jpeg_finish_compress(&c);
