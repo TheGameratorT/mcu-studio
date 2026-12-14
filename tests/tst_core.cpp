@@ -650,6 +650,45 @@ private slots:
         QVERIFY(differs);
     }
 
+    // Files that are not YCbCr: placement works on coefficients and never
+    // noticed, and the fill now quantizes its RGB into grayscale and into
+    // CMYK/YCCK too. Kept MCUs stay exact, every lost one is filled, and the
+    // fill is near the original (it interpolates smooth content).
+    void knownHoleFillOtherColorSpaces_data()
+    {
+        QTest::addColumn<int>("components");
+        QTest::addRow("grayscale") << 1;
+        QTest::addRow("cmyk") << 4;
+    }
+
+    void knownHoleFillOtherColorSpaces()
+    {
+        QFETCH(int, components);
+        Spec s;
+        s.width = 512;
+        s.height = 384;
+        s.quality = 92;
+        s.components = components;
+        if (components == 1)
+            s.h0 = s.v0 = 1; // as grayscale files are written
+        const QByteArray clean = testutil::make(s);
+        const qsizetype start = scanStart(clean), len = clean.size() - start;
+        QByteArray damaged = clean;
+        const QVector<holes::Hole> hs{{start + len / 2, 2048}};
+        std::memset(damaged.data() + hs[0].offset, 0, size_t(hs[0].length));
+        holes::Result r = holes::place(damaged, hs);
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        const int lost = int(std::count(r.lost.begin(), r.lost.end(), char(1)));
+        QVERIFY(lost > 0);
+        QString e;
+        QVERIFY2(holes::fillLost(r, {{holes::FillStrategy::Interpolate}}, &e), qPrintable(e));
+        QCOMPARE(r.filledMcus, lost);
+        const auto v = holes::compare(r, clean, &e);
+        QVERIFY2(v, qPrintable(e));
+        QCOMPARE(v->acMismatches, 0);
+        QVERIFY2(v->fillError < 30, qPrintable(QString::number(v->fillError)));
+    }
+
     // place then fillLost is repair; the sidecar between them carries the
     // lost MCUs, and a fill from it makes the same file.
     void knownHolePlaceThenFill()

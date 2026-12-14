@@ -1015,6 +1015,12 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const PlaceOption
         res.error = tr("Only sequential single-scan files are supported (this one is progressive or multi-scan).");
         return res;
     }
+    // shortcut: libjpeg codes a lone component one block per MCU, but the core sizes MCUs from the
+    // sampling factors, so a grayscale file sampled other than 1x1 (rare) would overrun; refused. Count blocks if one turns up.
+    if (info0->numComponents == 1 && (info0->hSamp[0] != 1 || info0->vSamp[0] != 1)) {
+        res.error = tr("This grayscale file is sampled %1x%2; only 1x1 is supported.").arg(info0->hSamp[0]).arg(info0->vSamp[0]);
+        return res;
+    }
     const qsizetype dataStart = s.scans.first().dataStart;
     std::sort(holes.begin(), holes.end(), [](const Hole &a, const Hole &b) { return a.offset < b.offset; });
     // A hole inside an APPn or COM payload (Exif, its thumbnail, MPF) costs
@@ -1982,6 +1988,12 @@ bool fillLost(Result &placed, const FillOptions &options, QString *error)
         case FillStrategy::Preview: {
             if (placed.preview.isNull()) {
                 placed.log << tr("no preview to fill from");
+                continue;
+            }
+            // shortcut: a CMYK file's preview is color-managed and the file decodes naively, so
+            // their colors differ; skipped rather than fit. Fit preview colors to the kept MCUs if CMYK files matter.
+            if (info->numComponents == 4) {
+                placed.log << tr("not filling from the preview: its colors do not match a CMYK file's");
                 continue;
             }
             mask = insideRegion(left, *info, placed.preview.region);
