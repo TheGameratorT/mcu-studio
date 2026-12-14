@@ -372,9 +372,10 @@ bool holeOptions(const QCommandLineParser &parser, holes::Options *opt, QString 
                 {QStringLiteral("preview"), holes::FillStrategy::Preview},
                 {QStringLiteral("reference"), holes::FillStrategy::Reference},
                 {QStringLiteral("lama"), holes::FillStrategy::Lama},
-                {QStringLiteral("interpolate"), holes::FillStrategy::Interpolate}};
+                {QStringLiteral("interpolate"), holes::FillStrategy::Interpolate},
+                {QStringLiteral("soft"), holes::FillStrategy::Soft}};
             if (!names.contains(name)) {
-                *error = QStringLiteral("--fill: unknown strategy \"%1\" (none, preview, reference, lama, interpolate)").arg(name);
+                *error = QStringLiteral("--fill: unknown strategy \"%1\" (none, preview, reference, lama, interpolate, soft)").arg(name);
                 return false;
             }
             f.chain.append(names.value(name));
@@ -432,6 +433,10 @@ void printHoles(const holes::Result &r, bool json)
             q.insert(QStringLiteral("previewAt"), oc.previewAt);
             q.insert(QStringLiteral("previewMargin"), oc.previewMargin);
             q.insert(QStringLiteral("edgeColumn"), oc.edgeColumn);
+            if (oc.scan >= 0) {
+                q.insert(QStringLiteral("scan"), oc.scan);
+                q.insert(QStringLiteral("scanName"), oc.scanName);
+            }
             if (i < r.plans.size()) {
                 q.insert(QStringLiteral("cutBits"), double(r.plans[i].cutBits));
                 q.insert(QStringLiteral("skipBits"), r.plans[i].skipBits);
@@ -508,11 +513,14 @@ int cmdHoles(const QStringList &args, const QCommandLineParser &parser, bool pla
         return fail(QStringLiteral("no holes given: --hole OFFSET:LENGTH, --holes FILE, or FILE.holes.json beside it"));
     if (placeOnly)
         opt.doFill = false;
+    // A progressive file loses detail, not whole MCUs: by default it stays soft.
+    if (const auto info = jr::probe(bytes); info && !info->interleavedSingleScan() && !parser.isSet(QStringLiteral("fill")))
+        opt.fill.chain = {holes::FillStrategy::Soft};
     const holes::Result r = holes::repair(bytes, hs, opt);
     printHoles(r, json);
     if (placeOnly && r.ok()) {
         const holes::LostSidecar sc{QFileInfo(args.first()).absoluteFilePath(), hs, r.mcusX,
-                                    r.mcusX > 0 ? int(r.lost.size() / r.mcusX) : 0, r.lost};
+                                    r.mcusX > 0 ? int(r.lost.size() / r.mcusX) : 0, r.lost, r.lostCoefs};
         if (!holes::writeLostSidecar(output + QStringLiteral(".lost.json"), sc, &err))
             return fail(err);
         if (!json)
@@ -544,7 +552,9 @@ int cmdFill(const QStringList &args, const QCommandLineParser &parser, const QSt
         return fail(err);
     if (info->mcusX != sc->mcusX || info->mcusY != sc->mcusY)
         return fail(QStringLiteral("%1 does not belong to %2: its grid differs").arg(lostPath, args.first()));
-    r.lost = sc->lost, r.mcusX = sc->mcusX;
+    r.lost = sc->lost, r.mcusX = sc->mcusX, r.lostCoefs = sc->lostCoefs;
+    if (!r.lostCoefs.isEmpty() && !parser.isSet(QStringLiteral("fill")))
+        opt.fill.chain = {holes::FillStrategy::Soft};
     if (opt.fill.chain.contains(holes::FillStrategy::Preview) && opt.place.usePreview) {
         QByteArray input;
         QFile f(sc->input);
@@ -782,7 +792,7 @@ int main(int argc, char *argv[])
                                  QStringLiteral("name=v,..."));
     QCommandLineOption fillOpt(QStringLiteral("fill"),
                                QStringLiteral("holes, fill: what fills the lost MCUs, in order, each taking what it can: "
-                                              "preview, reference, lama, interpolate, none (default preview,interpolate)."),
+                                              "preview, reference, lama, interpolate, soft, none (default preview,interpolate; soft for progressive files)."),
                                QStringLiteral("a,b,..."));
     QCommandLineOption referenceOpt(QStringLiteral("reference"), QStringLiteral("holes, fill: another copy of the picture, for --fill reference."), QStringLiteral("file"));
     QCommandLineOption referenceOffsetOpt(QStringLiteral("reference-offset"), QStringLiteral("holes, fill: where the reference sits, in MCUs."), QStringLiteral("x,y"));

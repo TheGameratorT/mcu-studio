@@ -53,6 +53,11 @@ struct Outcome {
     // the best); the picture column where the edge cues put it.
     int bitsBest = -1, previewAt = -1, edgeColumn = -1;
     double previewMargin = 0;
+    // Progressive and multi-scan files: the scan the hole lies in, whose
+    // units (MCUs of an interleaved scan, blocks of one component otherwise)
+    // lostAt and lost count.
+    int scan = -1;
+    QString scanName;
 };
 
 // How much each placement cue counts: an exponent on its factor in the score, 0 leaves it out.
@@ -87,6 +92,7 @@ enum class FillStrategy {
     Reference,   // another copy of the picture (FillOptions::referencePath)
     Lama,        // the local LaMa inpainting model: made up, not recovered
     Interpolate, // between the rows above and below
+    Soft,        // progressive files: missing detail stays 0; only a lost DC is interpolated
 };
 
 struct FillOptions {
@@ -115,6 +121,10 @@ struct Result {
     int mcusX = 0;               // MCUs per row
     Preview preview;             // the embedded preview the placement used, null without
     QByteArray lost;             // per final MCU, 1 where nothing was recovered (filled)
+    // Progressive and multi-scan files: per block (MCU-major), 8 bytes, the
+    // zigzag positions no scan delivered; fills replace only those. Empty
+    // for single-scan files, where a lost MCU is lost whole.
+    QByteArray lostCoefs;
     bool lowConfidence = false;  // an estimated missing count had a small margin
     bool ok() const { return error.isEmpty(); }
 };
@@ -147,6 +157,7 @@ struct LostSidecar {
     QVector<Hole> holes;
     int mcusX = 0, mcusY = 0;
     QByteArray lost;      // mcusX * mcusY, 1 where lost
+    QByteArray lostCoefs; // as Result::lostCoefs
 };
 bool writeLostSidecar(const QString &path, const LostSidecar &sidecar, QString *error);
 std::optional<LostSidecar> readLostSidecar(const QString &path, QString *error);

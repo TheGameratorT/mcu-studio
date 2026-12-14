@@ -28,6 +28,7 @@ struct Spec {
     bool optimize = false;
     int seed = 1;
     int components = 3; // 1: grayscale; 4: YCCK with an Adobe marker (inverted CMYK, as Photoshop writes)
+    bool multiScan = false; // sequential, one scan per component
 };
 
 // Smooth, photograph-like content: broad gradients, a few blobs, mild
@@ -98,6 +99,13 @@ inline QByteArray encode(const QByteArray &rgb, const Spec &s)
     c.optimize_coding = s.optimize ? TRUE : FALSE;
     if (s.progressive)
         jpeg_simple_progression(&c);
+    static jpeg_scan_info perComponent[4];
+    if (s.multiScan) {
+        for (int k = 0; k < s.components; ++k)
+            perComponent[k] = jpeg_scan_info{1, {k, 0, 0, 0}, 0, 63, 0, 0};
+        c.scan_info = perComponent;
+        c.num_scans = s.components;
+    }
     jpeg_start_compress(&c, TRUE);
     while (c.next_scanline < c.image_height) {
         JSAMPROW row = reinterpret_cast<JSAMPROW>(in.data()) + size_t(c.next_scanline) * size_t(s.width) * size_t(s.components);

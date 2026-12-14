@@ -141,6 +141,7 @@ add_library(mcu_core STATIC
     src/AutoColor.h
     src/Analysis.cpp
     src/Analysis.h
+    src/BitReader.h
     src/Bitstream.cpp
     src/Bitstream.h
     src/ColorMath.cpp
@@ -157,6 +158,9 @@ add_library(mcu_core STATIC
     src/ImageDocument.cpp
     src/ImageDocument.h
     src/JpegRepair.cpp
+    src/Progressive.cpp
+    src/Progressive.h
+    src/ProgressiveRepair.cpp
     src/JpegRepair.h
     src/JpegStructure.cpp
     src/JpegStructure.h

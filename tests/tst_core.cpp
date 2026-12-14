@@ -19,6 +19,7 @@
 #include "DonorSearch.h"
 #include "Exif.h"
 #include "HoleRepair.h"
+#include "Progressive.h"
 #include "ImageDocument.h"
 #include "JpegRepair.h"
 #include "JpegStructure.h"
@@ -1071,6 +1072,294 @@ private slots:
         const auto restored = bitstream::deleteBits(*inserted, at, 13);
         QVERIFY(restored);
         QCOMPARE(coefBytes(*restored), coefBytes(jpeg));
+    }
+
+    // The progressive decoder reads a clean file exactly as libjpeg does:
+    // every coefficient of every block, padding included.
+    void progressiveDecodeMatchesLibjpeg_data()
+    {
+        QTest::addColumn<int>("variant");
+        QTest::addRow("progressive 4:2:0") << 0;
+        QTest::addRow("progressive 4:4:4") << 1;
+        QTest::addRow("progressive optimized") << 2;
+        QTest::addRow("progressive restart 7") << 3;
+        QTest::addRow("progressive grayscale") << 4;
+        QTest::addRow("progressive odd size") << 5;
+        QTest::addRow("sequential per component") << 6;
+    }
+
+    void progressiveDecodeMatchesLibjpeg()
+    {
+        QFETCH(int, variant);
+        Spec s;
+        s.progressive = variant != 6;
+        s.multiScan = variant == 6;
+        if (variant == 1)
+            s.h0 = s.v0 = 1;
+        s.optimize = variant == 2;
+        if (variant == 3)
+            s.restartInterval = 7;
+        if (variant == 4) {
+            s.components = 1;
+            s.h0 = s.v0 = 1;
+        }
+        if (variant == 5)
+            s.width = 333, s.height = 217;
+        const QByteArray jpeg = testutil::make(s);
+        const prog::Frame f = prog::frame(jpeg);
+        QVERIFY2(f.isValid(), qPrintable(f.unsupported));
+        QString err;
+        const auto st = prog::decodeClean(jpeg, f, &err);
+        QVERIFY2(st, qPrintable(err));
+        const auto cf = jr::Coefs::load(jpeg, &err);
+        QVERIFY2(cf, qPrintable(err));
+        QCOMPARE(qsizetype(cf->raw()->unit_count), qsizetype(f.blockCount()));
+        for (int i = 0; i < f.blockCount() * 64; ++i)
+            if (st->coef[i] != cf->raw()->data[i])
+                QFAIL(qPrintable(QStringLiteral("block %1 coefficient %2: %3, libjpeg %4")
+                                     .arg(i / 64).arg(i % 64).arg(st->coef[i]).arg(cf->raw()->data[i])));
+    }
+
+    // Known holes in a progressive file: a hole in one pass, or two in one,
+    // and the repair keeps every coefficient it does not mark lost exactly
+    // (a refining pass that could not be read through blocks leaves those a
+    // little coarser, never wrong by more than its bits).
+    // Through holes::place: a progressive file comes back progressive, with
+    // every coefficient a scan delivered as the original has it (a refinement
+    // short at most), and a fill changes only what no scan delivered.
+    void progressivePlaceAndFill()
+    {
+        Spec s;
+        s.width = 512;
+        s.height = 384;
+        s.quality = 92;
+        s.progressive = true;
+        const QByteArray clean = testutil::make(s);
+        const prog::Frame f = prog::frame(clean);
+        QVERIFY(f.isValid());
+        QByteArray damaged = clean;
+        QVector<holes::Hole> hs;
+        for (const int si : {2, 4}) { // Cr AC, Y AC 6-63
+            const auto &sc = f.scans[si].scan;
+            const qsizetype len = std::min<qsizetype>(64, sc.dataLength() / 10);
+            hs.append({sc.dataStart + sc.dataLength() * 2 / 5, len});
+            std::memset(damaged.data() + hs.last().offset, 0, size_t(len));
+        }
+        holes::Result r = holes::place(damaged, hs);
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        const auto info = jr::probe(r.jpeg);
+        QVERIFY(info && info->progressive);
+        QCOMPARE(r.lostCoefs.size(), qsizetype(f.blockCount()) * 8);
+        QCOMPARE(r.outcomes.size(), 2);
+        QCOMPARE(r.outcomes[0].scan, 2);
+        const auto truth = jr::Coefs::load(clean), placed = jr::Coefs::load(r.jpeg);
+        QVERIFY(truth && placed);
+        const auto *lost = reinterpret_cast<const quint64 *>(r.lostCoefs.constData());
+        auto delivered = [&](int b, int z) { return !((lost[b] >> z) & 1); };
+        int lostCount = 0;
+        for (int b = 0; b < f.blockCount(); ++b)
+            for (int z = 0; z < 64; ++z) {
+                const int n = bitio::kNatural[z];
+                const int m = b / f.blocksPerMcu, k = (b % f.blocksPerMcu) * 64 + n;
+                if (delivered(b, z))
+                    QVERIFY2(std::abs(placed->mcu(m)[k] - truth->mcu(m)[k]) <= 3,
+                             qPrintable(QStringLiteral("block %1 zigzag %2").arg(b).arg(z)));
+                else
+                    ++lostCount;
+            }
+        QVERIFY(lostCount > 0);
+        // Soft leaves every block alone (no DC was lost here); interpolate
+        // changes lost coefficients only.
+        holes::Result soft = r;
+        QString err;
+        QVERIFY2(holes::fillLost(soft, {{holes::FillStrategy::Soft}}, &err), qPrintable(err));
+        QCOMPARE(soft.jpeg, r.jpeg);
+        holes::Result filled = r;
+        QVERIFY2(holes::fillLost(filled, {{holes::FillStrategy::Interpolate}}, &err), qPrintable(err));
+        const auto after = jr::Coefs::load(filled.jpeg);
+        QVERIFY(after);
+        int changed = 0;
+        for (int b = 0; b < f.blockCount(); ++b)
+            for (int z = 0; z < 64; ++z) {
+                const int m = b / f.blocksPerMcu, k = (b % f.blocksPerMcu) * 64 + bitio::kNatural[z];
+                const bool same = after->mcu(m)[k] == placed->mcu(m)[k];
+                if (delivered(b, z))
+                    QVERIFY2(same, qPrintable(QStringLiteral("block %1 zigzag %2 changed").arg(b).arg(z)));
+                else
+                    changed += !same;
+            }
+        QVERIFY(changed > 0);
+    }
+
+    void progressiveHoleIn_data()
+    {
+        QTest::addColumn<QVector<int>>("scans"); // a hole in each, at 40% (a second one in the same scan at 75%)
+        QTest::addColumn<bool>("boundedLoss");
+        QTest::addRow("DC first") << QVector<int>{0} << true;
+        QTest::addRow("AC 1-5 Y") << QVector<int>{1} << true;
+        QTest::addRow("AC 1-63 Cr") << QVector<int>{2} << true;
+        QTest::addRow("AC 6-63 Y") << QVector<int>{4} << true;
+        QTest::addRow("AC refine Y bit 1") << QVector<int>{5} << true;
+        QTest::addRow("DC refine") << QVector<int>{6} << true;
+        QTest::addRow("AC refine Y bit 0") << QVector<int>{9} << true;
+        // That scan holds a few hundred bits for 12288 blocks: the cues cannot
+        // settle the first count, so its tail is given up; nothing may be wrong.
+        QTest::addRow("two in AC 6-63 Y") << QVector<int>{4, 4} << false;
+        QTest::addRow("AC 6-63 Y and its refinements") << QVector<int>{4, 5, 9} << true;
+    }
+
+private:
+    // How a prog::repair result compares with the clean file's coefficients:
+    // wrong counts those neither lost nor within a refinement of the truth;
+    // lostData the lost blocks that held something (a lost run of blocks with
+    // nothing in the band, common in high bands, costs nothing).
+    struct ProgCheck {
+        int wrong = 0, lostData = 0, coarse = 0;
+        QString first, log;
+    };
+    static ProgCheck checkProg(const QByteArray &clean, const QByteArray &damaged, const prog::Frame &f,
+                               const QVector<std::pair<qsizetype, qsizetype>> &hs)
+    {
+        ProgCheck c;
+        const auto truth = prog::decodeClean(clean, f);
+        const prog::Repaired r = prog::repair(damaged, f, hs);
+        if (!truth || !r.ok()) {
+            c.wrong = -1;
+            c.first = r.error;
+            return c;
+        }
+        c.log = r.log.join(QLatin1Char('\n'));
+        QHash<int, int> levels; // DC offset -> blocks
+        for (int b = 0; b < f.blockCount(); ++b) {
+            bool held = false;
+            for (int z = 0; z < 64; ++z) {
+                const int n = bitio::kNatural[z];
+                const int t = truth->coef[qsizetype(b) * 64 + n];
+                if ((r.st.lost[b] >> z) & 1) {
+                    held |= t != 0;
+                    continue;
+                }
+                const int d = std::abs(r.st.coef[qsizetype(b) * 64 + n] - t);
+                if (d == 0)
+                    continue;
+                // Refinements not read leave a coefficient a little coarse; a DC
+                // level after a DC hole is fitted, not decoded: off, if at all,
+                // by one offset over a whole tail (checked below).
+                if (((r.st.broken[b] >> z) & 1) && (d <= 3 || z == 0)) {
+                    if (z == 0 && d > 3)
+                        ++levels[r.st.coef[qsizetype(b) * 64] - t];
+                    ++c.coarse;
+                    continue;
+                }
+                if (!c.wrong++)
+                    c.first = QStringLiteral("block %1 zigzag %2: %3, should be %4")
+                                  .arg(b).arg(z).arg(r.st.coef[qsizetype(b) * 64 + n]).arg(t);
+            }
+            c.lostData += held;
+        }
+        // A fitted level is one offset for many blocks; scattered ones are a
+        // misplaced tail.
+        for (auto it = levels.cbegin(); it != levels.cend(); ++it)
+            if (it.value() < 16) {
+                c.wrong += it.value();
+                if (c.first.isEmpty())
+                    c.first = QStringLiteral("DC off by %1 in %2 blocks").arg(it.key()).arg(it.value());
+            }
+        return c;
+    }
+
+private slots:
+    void progressiveHoleIn()
+    {
+        QFETCH(QVector<int>, scans);
+        QFETCH(bool, boundedLoss);
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.quality = 92;
+        s.progressive = true;
+        const QByteArray clean = testutil::make(s);
+        const prog::Frame f = prog::frame(clean);
+        QVERIFY2(f.isValid(), qPrintable(f.unsupported));
+        QCOMPARE(f.scans.size(), 10);
+        QByteArray damaged = clean;
+        QVector<std::pair<qsizetype, qsizetype>> hs;
+        QHash<int, int> seen;
+        for (const int si : scans) {
+            const auto &sc = f.scans[si].scan;
+            const int nth = seen[si]++;
+            const qsizetype len = std::min<qsizetype>(256, sc.dataLength() / 10);
+            const qsizetype at = sc.dataStart + sc.dataLength() * (nth ? 75 : 40) / 100;
+            hs.append({at, len});
+            std::memset(damaged.data() + at, 0, size_t(len));
+        }
+        const ProgCheck c = checkProg(clean, damaged, f, hs);
+        qDebug() << c.log << "lost blocks with data" << c.lostData << "coarse" << c.coarse;
+        QVERIFY2(c.wrong == 0, qPrintable(QStringLiteral("%1 wrong coefficients, first %2").arg(c.wrong).arg(c.first)));
+        if (boundedLoss)
+            QVERIFY(c.lostData < f.blockCount() / 4);
+    }
+
+    // Wherever a hole falls and however long, on a bigger picture than the
+    // rows above: nothing comes back wrong (lost or coarse is allowed).
+    void progressiveHoleSweep_data()
+    {
+        QTest::addColumn<int>("scan");
+        QTest::addColumn<int>("percent");
+        QTest::addColumn<int>("length");
+        for (const int si : {1, 4, 5, 7, 9})
+            for (const int pc : {15, 50, 85})
+                for (const int len : {256, 4096})
+                    QTest::addRow("scan %d at %d%% +%d", si, pc, len) << si << pc << len;
+    }
+
+    void progressiveHoleSweep()
+    {
+        QFETCH(int, scan);
+        QFETCH(int, percent);
+        QFETCH(int, length);
+        static const QByteArray clean = [] {
+            Spec s;
+            s.width = 1600;
+            s.height = 1200;
+            s.quality = 90;
+            s.progressive = true;
+            return testutil::make(s);
+        }();
+        const prog::Frame f = prog::frame(clean);
+        QVERIFY(f.isValid());
+        const auto &sc = f.scans[scan].scan;
+        const qsizetype len = std::min<qsizetype>(length, sc.dataLength() / 5);
+        const qsizetype at = sc.dataStart + (sc.dataLength() - len) * percent / 100;
+        QByteArray damaged = clean;
+        std::memset(damaged.data() + at, 0, size_t(len));
+        const ProgCheck c = checkProg(clean, damaged, f, {{at, len}});
+        QVERIFY2(c.wrong == 0, qPrintable(QStringLiteral("%1 wrong coefficients, first %2\n%3")
+                                              .arg(c.wrong).arg(c.first, c.log)));
+    }
+
+    // A sequential file written one component per scan: each scan's blocks
+    // are its units, rows codedW wide.
+    void multiScanHole()
+    {
+        Spec s;
+        s.width = 640;
+        s.height = 480;
+        s.multiScan = true;
+        const QByteArray clean = testutil::make(s);
+        const prog::Frame f = prog::frame(clean);
+        QVERIFY2(f.isValid(), qPrintable(f.unsupported));
+        QCOMPARE(f.scans.size(), 3);
+        QVERIFY(!f.progressive);
+        for (const int si : {0, 1}) {
+            const auto &sc = f.scans[si].scan;
+            const qsizetype at = sc.dataStart + sc.dataLength() * 2 / 5, len = std::min<qsizetype>(128, sc.dataLength() / 10);
+            QByteArray damaged = clean;
+            std::memset(damaged.data() + at, 0, size_t(len));
+            const ProgCheck c = checkProg(clean, damaged, f, {{at, len}});
+            QVERIFY2(c.wrong == 0, qPrintable(QStringLiteral("scan %1: %2 wrong coefficients, first %3\n%4")
+                                                  .arg(si).arg(c.wrong).arg(c.first, c.log)));
+        }
     }
 
     // An interval cuts made short (two here, each padding again): the map,

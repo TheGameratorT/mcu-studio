@@ -24,6 +24,7 @@
 #include "DctEdge.h"
 #include "JpegRepair.h"
 #include "JpegStructure.h"
+#include "Progressive.h"
 #include "ReferenceFill.h"
 
 namespace holes {
@@ -970,6 +971,64 @@ struct PreviewSource {
     QVector<Hole> holes;
 };
 
+// A progressive or multi-scan file: every scan decoded on its own, each
+// hole's run placed in its scan (see prog::repair), and the coefficients
+// written back as the file was coded (progressive stays progressive). What
+// no scan delivered stays 0 and is listed per block in lostCoefs.
+Result placeScanByScan(const QByteArray &jpeg, const QVector<Hole> &holes, Result res)
+{
+    const prog::Frame f = prog::frame(jpeg);
+    if (!f.isValid()) {
+        res.error = f.unsupported.isEmpty() ? tr("No scan found.") : f.unsupported;
+        return res;
+    }
+    QVector<std::pair<qsizetype, qsizetype>> hs;
+    for (const Hole &h : holes)
+        hs.append({h.offset, h.length});
+    prog::Repaired r = prog::repair(jpeg, f, hs);
+    if (!r.ok()) {
+        res.error = r.error;
+        return res;
+    }
+    res.log += r.log;
+    res.lowConfidence = r.lowConfidence;
+    for (const prog::HoleOutcome &h : std::as_const(r.outcomes)) {
+        Outcome o;
+        o.offset = h.offset;
+        o.scan = h.scan;
+        o.scanName = h.scanName;
+        o.lostAt = h.lostAt;
+        o.lost = h.lost + h.dropped;
+        o.how = h.how;
+        o.margin = h.margin;
+        res.outcomes << o;
+    }
+    // The shape (markers, tables, frame) from the damaged file itself: libjpeg
+    // reads it through the zeros, and every block is overwritten.
+    const auto c = jr::Coefs::load(jpeg, &res.error);
+    if (!c)
+        return res;
+    const jr::Info info = c->info();
+    if (info.mcusX != f.mcusX || info.mcusY != f.mcusY || info.blocksPerMcu != f.blocksPerMcu) {
+        res.error = tr("libjpeg lays this file's blocks out differently than its scans do.");
+        return res;
+    }
+    const QByteArray payload(reinterpret_cast<const char *>(r.st.coef.constData()), r.st.coef.size() * 2);
+    if (!c->apply({jr::Op::fillScope(jr::Scope::wholeImage(), payload, info.mcuCount())}, &res.error))
+        return res;
+    const auto written = c->write(jpeg, &res.error);
+    if (!written)
+        return res;
+    res.jpeg = *written;
+    res.mcusX = info.mcusX;
+    res.lost = QByteArray(info.mcuCount(), 0);
+    for (int b = 0; b < r.st.lost.size(); ++b)
+        if (r.st.lost[b])
+            res.lost[b / f.blocksPerMcu] = 1;
+    res.lostCoefs = QByteArray(reinterpret_cast<const char *>(r.st.lost.constData()), r.st.lost.size() * 8);
+    return res;
+}
+
 Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const PlaceOptions &opt, const PreviewSource &pvSrc)
 {
     // A hole broke the header's segment chain, but its own tables survive
@@ -1011,10 +1070,7 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const PlaceOption
     const auto info0 = jr::probe(jpeg, &res.error);
     if (!info0)
         return res;
-    if (!info0->interleavedSingleScan()) {
-        res.error = tr("Only sequential single-scan files are supported (this one is progressive or multi-scan).");
-        return res;
-    }
+    const bool scanByScan = !info0->interleavedSingleScan();
     // shortcut: libjpeg codes a lone component one block per MCU, but the core sizes MCUs from the
     // sampling factors, so a grayscale file sampled other than 1x1 (rare) would overrun; refused. Count blocks if one turns up.
     if (info0->numComponents == 1 && (info0->hSamp[0] != 1 || info0->vSamp[0] != 1)) {
@@ -1072,16 +1128,25 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const PlaceOption
     {
         int illegal = 0;
         qsizetype first = -1;
-        for (qsizetype b = dataStart; b + 1 < dataEnd; ++b) {
-            const quint8 n = quint8(jpeg.at(b + 1));
-            if (quint8(jpeg.at(b)) != 0xFF || n == 0x00 || (n & 0xF8) == 0xD0)
-                continue;
-            if (std::any_of(holes.begin(), holes.end(),
-                            [&](const Hole &h) { return b >= h.offset && b < h.offset + h.length; }))
-                continue;
-            if (first < 0)
-                first = b;
-            ++illegal;
+        // Scan by scan, the headers between scans (DHT, SOS) are not data.
+        QVector<std::pair<qsizetype, qsizetype>> ranges{{dataStart, dataEnd}};
+        if (scanByScan) {
+            ranges.clear();
+            for (const auto &sc : s.scans)
+                ranges.append({sc.dataStart, sc.dataEnd});
+        }
+        for (const auto &[from, to] : ranges) {
+            for (qsizetype b = from; b + 1 < to; ++b) {
+                const quint8 n = quint8(jpeg.at(b + 1));
+                if (quint8(jpeg.at(b)) != 0xFF || n == 0x00 || (n & 0xF8) == 0xD0)
+                    continue;
+                if (std::any_of(holes.begin(), holes.end(),
+                                [&](const Hole &h) { return b >= h.offset && b < h.offset + h.length; }))
+                    continue;
+                if (first < 0)
+                    first = b;
+                ++illegal;
+            }
         }
         if (illegal > 0)
             res.log << tr("warning: the picture data holds %1 bytes outside the holes that start no valid marker "
@@ -1089,6 +1154,8 @@ Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, const PlaceOption
                            .arg(illegal)
                            .arg(first);
     }
+    if (scanByScan)
+        return placeScanByScan(jpeg, holes, res);
     // Holes so close that the data between them never decodes into step
     // with the MCU boundaries are one hole.
     for (int i = holes.size() - 1; i > 0; --i)
@@ -1964,6 +2031,44 @@ Preview findPreview(const QByteArray &jpeg, const QVector<Hole> &holes, int widt
     return locatePreview(jpeg, holes, width, height);
 }
 
+namespace {
+// A fill's patch for a file with lostCoefs, with every coefficient some scan
+// delivered put back: a fill supplies only what is missing.
+bool keepDelivered(const Result &placed, jr::Op &op, QString *error)
+{
+    const auto c = jr::Coefs::load(placed.jpeg, error);
+    if (!c)
+        return false;
+    const jr::Info info = c->info();
+    const int per = info.blocksPerMcu * 64;
+    const auto *lost = reinterpret_cast<const quint64 *>(placed.lostCoefs.constData());
+    if (placed.lostCoefs.size() != qsizetype(info.mcuCount()) * info.blocksPerMcu * 8 ||
+        op.scope.kind() != JR_SCOPE_MASK) {
+        if (error)
+            *error = tr("The lost coefficients do not match this file.");
+        return false;
+    }
+    const QByteArray &mask = op.scope.maskBytes();
+    auto *patch = reinterpret_cast<qint16 *>(op.coefs.data());
+    qsizetype k = 0;
+    for (int m = 0; m < mask.size(); ++m) {
+        if (!mask[m])
+            continue;
+        const qint16 *cur = c->mcu(m);
+        for (int b = 0; b < info.blocksPerMcu; ++b) {
+            const quint64 gone = lost[qsizetype(m) * info.blocksPerMcu + b];
+            for (int z = 0; z < 64; ++z)
+                if (!((gone >> z) & 1)) {
+                    const int n = b * 64 + bitio::kNatural[z];
+                    patch[k * per + n] = cur[n];
+                }
+        }
+        ++k;
+    }
+    return true;
+}
+} // namespace
+
 bool fillLost(Result &placed, const FillOptions &options, QString *error)
 {
     QByteArray left = placed.lost;
@@ -1981,6 +2086,29 @@ bool fillLost(Result &placed, const FillOptions &options, QString *error)
         switch (how) {
         case FillStrategy::None:
             continue;
+        case FillStrategy::Soft: {
+            // Missing detail stays 0, which costs sharpness only; a missing DC
+            // would leave a grey block, so those blocks get their DC (and what
+            // else is missing) from the rows above and below.
+            QByteArray dcLost(left.size(), 0);
+            if (!placed.lostCoefs.isEmpty()) {
+                const auto *lost = reinterpret_cast<const quint64 *>(placed.lostCoefs.constData());
+                for (int m = 0; m < left.size(); ++m)
+                    for (int b = 0; b < info->blocksPerMcu && left[m]; ++b)
+                        if (lost[qsizetype(m) * info->blocksPerMcu + b] & 1)
+                            dcLost[m] = 1;
+            }
+            const int kept = n - count(dcLost);
+            if (kept)
+                placed.log << tr("left %1 MCUs soft (the detail no scan delivered stays out)").arg(kept);
+            std::fill(left.begin(), left.end(), char(0));
+            if (count(dcLost) == 0)
+                continue;
+            mask = dcLost;
+            op = fillOp(placed.jpeg, *info, mask, count(mask), error);
+            what = tr("(their lost DC) by interpolating between the rows above and below");
+            break;
+        }
         case FillStrategy::Interpolate:
             op = fillOp(placed.jpeg, *info, mask, n, error);
             what = tr("by interpolating between the rows above and below");
@@ -2049,6 +2177,8 @@ bool fillLost(Result &placed, const FillOptions &options, QString *error)
         }
         if (!op)
             return false;
+        if (!placed.lostCoefs.isEmpty() && !keepDelivered(placed, *op, error))
+            return false;
         const auto filled = jr::apply(placed.jpeg, {*op}, error);
         if (!filled)
             return false;
@@ -2090,8 +2220,11 @@ bool writeLostSidecar(const QString &path, const LostSidecar &sc, QString *error
     const QJsonObject o{{QStringLiteral("version"), 1},       {QStringLiteral("input"), sc.input},
                         {QStringLiteral("holes"), holesOut},  {QStringLiteral("mcusX"), sc.mcusX},
                         {QStringLiteral("mcusY"), sc.mcusY},  {QStringLiteral("lost"), runs}};
+    QJsonObject withCoefs = o;
+    if (!sc.lostCoefs.isEmpty()) // 8 bytes a block, mostly zero: compressed
+        withCoefs.insert(QStringLiteral("lostCoefs"), QString::fromLatin1(qCompress(sc.lostCoefs).toBase64()));
     QFile f(path);
-    if (!f.open(QIODevice::WriteOnly) || f.write(QJsonDocument(o).toJson()) < 0) {
+    if (!f.open(QIODevice::WriteOnly) || f.write(QJsonDocument(withCoefs).toJson()) < 0) {
         if (error)
             *error = tr("Cannot write %1: %2").arg(path, f.errorString());
         return false;
@@ -2128,6 +2261,11 @@ std::optional<LostSidecar> readLostSidecar(const QString &path, QString *error)
         if (m < 0 || n < 0 || m + n > sc.lost.size())
             return bad(tr("a lost run lies outside the grid"));
         std::fill(sc.lost.begin() + m, sc.lost.begin() + m + n, char(1));
+    }
+    if (o.contains(QStringLiteral("lostCoefs"))) {
+        sc.lostCoefs = qUncompress(QByteArray::fromBase64(o.value(QStringLiteral("lostCoefs")).toString().toLatin1()));
+        if (sc.lostCoefs.isEmpty() || sc.lostCoefs.size() % 8)
+            return bad(tr("bad lost coefficients"));
     }
     return sc;
 }

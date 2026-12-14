@@ -747,6 +747,8 @@ int jr_coefs_write(const jr_coefs *c, const uint8_t *src, size_t src_len,
     dstinfo.comp_info[ci].quant_tbl_no = ci;
   }
   dstinfo.optimize_coding = TRUE;
+  /* A progressive source stays progressive. */
+  if (srcinfo.progressive_mode) jpeg_simple_progression(&dstinfo);
 #ifdef C_ARITH_CODING_SUPPORTED
   if (srcinfo.arith_code) {
     dstinfo.arith_code = TRUE;
