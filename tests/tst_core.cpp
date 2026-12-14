@@ -61,9 +61,29 @@ QByteArray withOwnThumbnail(const QByteArray &jpeg, int width)
     return testutil::withExifThumbnail(jpeg, thumb);
 }
 
+
 qsizetype scanStart(const QByteArray &jpeg)
 {
     return jpegfile::walk(jpeg).scans.value(0).dataStart;
+}
+
+// 1024 x 768 with its own Exif thumbnail and six holes of about three rows
+// each, plus a small one late.
+void multiRowCase(QByteArray *clean, QByteArray *damaged, QVector<holes::Hole> *hs)
+{
+    Spec s;
+    s.width = 1024;
+    s.height = 768;
+    s.quality = 92;
+    s.seed = 7;
+    *clean = withOwnThumbnail(testutil::make(s), 256);
+    const qsizetype start = scanStart(*clean), len = clean->size() - start;
+    *damaged = *clean;
+    for (int n = 0; n < 6; ++n)
+        hs->append({start + len * (15 + 12 * n) / 100, 6144});
+    hs->append({start + len * 90 / 100, 512});
+    for (const auto &h : std::as_const(*hs))
+        std::memset(damaged->data() + h.offset, 0, size_t(h.length));
 }
 
 // Stands in for a model: paints the hole one flat color, optionally handing
@@ -579,22 +599,11 @@ private slots:
     // helping and without it.
     void knownHolesMultiRowLosses()
     {
-        Spec s;
-        s.width = 1024;
-        s.height = 768;
-        s.quality = 92;
-        s.seed = 7;
-        const QByteArray clean = withOwnThumbnail(testutil::make(s), 256);
-        const qsizetype start = scanStart(clean), len = clean.size() - start;
-        QByteArray damaged = clean;
+        QByteArray clean, damaged;
         QVector<holes::Hole> hs;
-        for (int n = 0; n < 6; ++n)
-            hs.append({start + len * (15 + 12 * n) / 100, 6144});
-        hs.append({start + len * 90 / 100, 512});
-        for (const auto &h : hs)
-            std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        multiRowCase(&clean, &damaged, &hs);
         for (const bool preview : {false, true}) {
-            const holes::Result r = holes::repair(damaged, hs, true, preview);
+            const holes::Result r = holes::repair(damaged, hs, {true, preview, {}});
             QVERIFY2(r.ok(), qPrintable(r.error));
             QCOMPARE(r.log.filter(QStringLiteral("embedded preview")).isEmpty(), !preview);
             QString err;
@@ -602,6 +611,38 @@ private slots:
             QVERIFY2(v, qPrintable(err));
             QVERIFY2(v->acMismatches == 0, qPrintable(r.log.join(QLatin1Char('\n'))));
         }
+    }
+
+    // The cue weights reach the decision: with the preview alone (search on,
+    // every other cue weighed 0) the same case comes out exact, and the
+    // preview alone puts every segment where it belongs; with every cue at 0
+    // nothing tells the counts apart, and they change.
+    void knownHoleCueWeights()
+    {
+        QByteArray clean, damaged;
+        QVector<holes::Hole> hs;
+        multiRowCase(&clean, &damaged, &hs);
+        const holes::Result base = holes::repair(damaged, hs);
+        QVERIFY2(base.ok(), qPrintable(base.error));
+        holes::Options alone;
+        alone.cues = {0, 0, 0, 0, 1, true};
+        const holes::Result r = holes::repair(damaged, hs, alone);
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QVERIFY2(v->acMismatches == 0, qPrintable(r.log.join(QLatin1Char('\n'))));
+        for (const auto &oc : r.outcomes)
+            if (oc.how == QLatin1String("estimated"))
+                QCOMPARE(oc.previewAt, oc.lostAt + oc.lost);
+        holes::Options none;
+        none.cues = {0, 0, 0, 0, 0, false};
+        const holes::Result z = holes::repair(damaged, hs, none);
+        QVERIFY2(z.ok(), qPrintable(z.error));
+        bool differs = false;
+        for (int i = 0; i < z.outcomes.size(); ++i)
+            differs |= z.outcomes[i].lost != base.outcomes[i].lost;
+        QVERIFY(differs);
     }
 
     // The lost MCUs filled from the thumbnail come closer to the original
@@ -620,7 +661,7 @@ private slots:
             std::memset(damaged.data() + h.offset, 0, size_t(h.length));
         double err[2];
         for (const bool preview : {false, true}) {
-            const holes::Result r = holes::repair(damaged, hs, true, preview);
+            const holes::Result r = holes::repair(damaged, hs, {true, preview, {}});
             QVERIFY2(r.ok(), qPrintable(r.error));
             QString e;
             const auto v = holes::compare(r, clean, &e);

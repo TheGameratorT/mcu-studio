@@ -38,6 +38,26 @@ struct Outcome {
     QString how;           // "estimated", "forced" or "restart interval"
     double margin = 0;     // for estimated and forced counts: how clearly the picture's cues chose it
     bool agrees = true;    // for a forced count: whether the cues alone chose the same
+    // Each cue on its own, where the first pass scored the hole, for comparing them: the count
+    // the bits alone pick; the final MCU where the preview alone puts the next segment, over
+    // every count (-1 without one), and how clearly (the runner-up more than a row away over
+    // the best); the picture column where the edge cues put it.
+    int bitsBest = -1, previewAt = -1, edgeColumn = -1;
+    double previewMargin = 0;
+};
+
+// How much each placement cue counts: an exponent on its factor in the score, 0 leaves it out.
+// level: the seam to the row above; breaks: the segment's own row ends; wrap: the seam at the
+// picture's side edges; bits: the lost bits against the neighbours'; preview: the embedded preview.
+struct Cues {
+    double level = 1, breaks = 1, wrap = 1, bits = 1, preview = 1;
+    bool search = false; // the preview judges every count, not only those the bits make plausible
+};
+
+struct Options {
+    bool fill = true;       // fill the re-inserted MCUs (else they keep the insert's duplicates)
+    bool usePreview = true; // find an embedded preview and use it to place, color and fill
+    Cues cues;
 };
 
 struct Result {
@@ -47,6 +67,7 @@ struct Result {
     QVector<bitstream::HolePlan> plans;
     QVector<Outcome> outcomes;   // one per hole
     int filledMcus = 0;
+    int mcusX = 0;               // MCUs per row
     QByteArray lost;             // per final MCU, 1 where nothing was recovered (filled)
     bool lowConfidence = false;  // an estimated missing count had a small margin
     bool ok() const { return error.isEmpty(); }
@@ -57,11 +78,10 @@ QVector<Hole> readSidecar(const QString &path, QString *error = nullptr);
 
 // Repairs the holes inside the picture data: any number without restart
 // markers (the MCUs each hole lost are estimated from the picture, the last
-// one's by the MCU count), one per restart interval with them. With `fill` false the inserted
-// MCUs keep the duplicate content the insert puts there. With `usePreview`, the largest embedded
-// preview no hole touched (Exif thumbnail, camera preview) helps place and color the segments and
-// fills the lost MCUs.
-Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill = true, bool usePreview = true);
+// one's by the MCU count), one per restart interval with them. With `usePreview`, the largest
+// embedded preview no hole touched (Exif thumbnail, camera preview) helps place and color the
+// segments and fills the lost MCUs; `cues` weighs the placement cues against each other.
+Result repair(const QByteArray &jpeg, QVector<Hole> holes, const Options &options = {});
 
 // For tests with synthetic holes: how the MCUs a repair kept compare with the
 // intact original. Every kept MCU should match it exactly in its AC
