@@ -318,7 +318,7 @@ QString verifyHoles(const holes::Result &r, const QByteArray &original)
 }
 
 int cmdHoles(const QStringList &args, const QStringList &holeSpecs, const QString &sidecar, bool noFill,
-             const QString &verify, const QString &output, bool json)
+             bool noPreview, const QString &verify, const QString &output, bool json)
 {
     if (args.isEmpty())
         return fail(QStringLiteral("holes needs a file"));
@@ -343,7 +343,7 @@ int cmdHoles(const QStringList &args, const QStringList &holeSpecs, const QStrin
     }
     if (hs.isEmpty())
         return fail(QStringLiteral("no holes given: --hole OFFSET:LENGTH, --holes FILE, or FILE.holes.json beside it"));
-    const holes::Result r = holes::repair(bytes, hs, !noFill);
+    const holes::Result r = holes::repair(bytes, hs, !noFill, !noPreview);
     if (json) {
         QJsonObject o;
         o.insert(QStringLiteral("ok"), r.ok());
@@ -599,9 +599,11 @@ int main(int argc, char *argv[])
     QCommandLineOption holeOpt(QStringLiteral("hole"), QStringLiteral("holes: a lost byte range OFFSET:LENGTH (repeatable)."), QStringLiteral("off:len"));
     QCommandLineOption holesOpt(QStringLiteral("holes"), QStringLiteral("holes: sidecar JSON {\"holes\": [[off, len], ...]}."), QStringLiteral("file"));
     QCommandLineOption noFillOpt(QStringLiteral("no-fill"), QStringLiteral("holes: leave the re-inserted MCUs unfilled."));
+    QCommandLineOption noPreviewOpt(QStringLiteral("no-preview"),
+                                    QStringLiteral("holes: ignore the embedded preview (Exif thumbnail)."));
     QCommandLineOption verifyOpt(QStringLiteral("verify"), QStringLiteral("holes: test aid, compare the kept MCUs with this intact original."), QStringLiteral("file"));
     QCommandLineOption repeatOpt(QStringLiteral("repeat"), QStringLiteral("bench: runs per stage (default 5)."), QStringLiteral("n"), QStringLiteral("5"));
-    parser.addOptions({jsonOpt, outOpt, csvOpt, reportOpt, mcuOpt, byteOpt, donorOpt, offsetOpt, donorTablesOpt, repeatOpt, holeOpt, holesOpt, noFillOpt, verifyOpt});
+    parser.addOptions({jsonOpt, outOpt, csvOpt, reportOpt, mcuOpt, byteOpt, donorOpt, offsetOpt, donorTablesOpt, repeatOpt, holeOpt, holesOpt, noFillOpt, noPreviewOpt, verifyOpt});
     parser.process(app);
 
     QStringList args = parser.positionalArguments();
@@ -621,7 +623,7 @@ int main(int argc, char *argv[])
         return cmdResync(args, parser.isSet(mcuOpt) ? parser.value(mcuOpt).toLongLong() : -1,
                          parser.isSet(byteOpt) ? parser.value(byteOpt).toLongLong() : -1, output, json);
     if (command == QLatin1String("holes"))
-        return cmdHoles(args, parser.values(holeOpt), parser.value(holesOpt), parser.isSet(noFillOpt), parser.value(verifyOpt), output, json);
+        return cmdHoles(args, parser.values(holeOpt), parser.value(holesOpt), parser.isSet(noFillOpt), parser.isSet(noPreviewOpt), parser.value(verifyOpt), output, json);
     if (command == QLatin1String("splice"))
         return cmdSplice(args, parser.value(donorOpt),
                          parser.isSet(offsetOpt) ? parser.value(offsetOpt).toLongLong() : -1,

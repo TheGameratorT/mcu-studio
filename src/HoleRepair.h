@@ -58,8 +58,10 @@ QVector<Hole> readSidecar(const QString &path, QString *error = nullptr);
 // Repairs the holes inside the picture data: any number without restart
 // markers (the MCUs each hole lost are estimated from the picture, the last
 // one's by the MCU count), one per restart interval with them. With `fill` false the inserted
-// MCUs keep the duplicate content the insert puts there.
-Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill = true);
+// MCUs keep the duplicate content the insert puts there. With `usePreview`, the largest embedded
+// preview no hole touched (Exif thumbnail, camera preview) helps place and color the segments and
+// fills the lost MCUs.
+Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill = true, bool usePreview = true);
 
 // For tests with synthetic holes: how the MCUs a repair kept compare with the
 // intact original. Every kept MCU should match it exactly in its AC

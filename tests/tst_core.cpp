@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Part of MCU Studio. See LICENSE and THIRD-PARTY-NOTICES.md.
 
+#include <QBuffer>
 #include <QCryptographicHash>
 #include <QImage>
 #include <QTemporaryDir>
@@ -49,6 +50,17 @@ QString writeTemp(const QTemporaryDir &dir, const QString &name, const QByteArra
 }
 
 // Scan data starts right after the first SOS segment.
+// `jpeg` with an Exif thumbnail of itself, `width` pixels wide.
+QByteArray withOwnThumbnail(const QByteArray &jpeg, int width)
+{
+    const QImage full = QImage::fromData(jpeg, "JPEG");
+    QByteArray thumb;
+    QBuffer buf(&thumb);
+    buf.open(QIODevice::WriteOnly);
+    full.scaledToWidth(width, Qt::SmoothTransformation).save(&buf, "JPEG", 90);
+    return testutil::withExifThumbnail(jpeg, thumb);
+}
+
 qsizetype scanStart(const QByteArray &jpeg)
 {
     return jpegfile::walk(jpeg).scans.value(0).dataStart;
@@ -500,6 +512,181 @@ private slots:
         QVERIFY(v->kept > jr::probe(clean)->mcuCount() * 9 / 10);
         for (int c = 0; c < 3; ++c)
             QVERIFY2(std::abs(v->dcOffsetError[c]) <= 2, qPrintable(QStringLiteral("DC offset error %1 %2 %3").arg(v->dcOffsetError[0]).arg(v->dcOffsetError[1]).arg(v->dcOffsetError[2])));
+    }
+
+    // A hole in an Exif payload is dropped.
+    void knownHoleInMetadataSegmentIsHarmless()
+    {
+        Spec s;
+        s.width = 512;
+        s.height = 384;
+        const QByteArray plain = testutil::make(s);
+        QByteArray app1("\xFF\xE1", 2);
+        const int payload = 9000;
+        app1.append(char((payload + 2) >> 8)).append(char((payload + 2) & 0xFF));
+        app1.append("Exif\0\0", 6).append(QByteArray(payload - 6, 'x'));
+        const QByteArray clean = plain.left(2) + app1 + plain.mid(2);
+        const qsizetype start = scanStart(clean), len = clean.size() - start;
+        QByteArray damaged = clean;
+        const QVector<holes::Hole> hs{{4096, 4096}, {start + len / 2, 512}};
+        for (const auto &h : hs)
+            std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result r = holes::repair(damaged, hs);
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        QCOMPARE(r.outcomes.size(), 1);
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QCOMPARE(v->acMismatches, 0);
+
+        // A hole on the quantization table: the walk resumes after it, but
+        // the picture cannot be decoded without the table.
+        const qsizetype dqt = clean.indexOf(QByteArrayLiteral("\xFF\xDB"));
+        QByteArray broken = clean;
+        std::memset(broken.data() + dqt, 0, 4);
+        QVERIFY(!holes::repair(broken, {{dqt, 4}}).ok());
+    }
+
+    // Holes every couple of rows: each estimate sees mostly rows the previous
+    // ones placed, so one placed off drags the next along (the wrap cue and
+    // the run-shift pass keep it from drifting).
+    void knownHolesDenseNoDrift()
+    {
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.quality = 92;
+        s.seed = 5;
+        const QByteArray clean = testutil::make(s);
+        const qsizetype start = scanStart(clean), len = clean.size() - start;
+        QByteArray damaged = clean;
+        QVector<holes::Hole> hs;
+        for (int n = 0; n < 10; ++n)
+            hs.append({start + len * (20 + 6 * n) / 100, 1024});
+        for (const auto &h : hs)
+            std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result r = holes::repair(damaged, hs);
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        QCOMPARE(r.outcomes.size(), 10);
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QVERIFY2(v->acMismatches == 0, qPrintable(r.log.join(QLatin1Char('\n'))));
+    }
+
+    // A picture with its own Exif thumbnail and holes of about three rows
+    // each, plus a small one late: every kept MCU exact, with the thumbnail
+    // helping and without it.
+    void knownHolesMultiRowLosses()
+    {
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.quality = 92;
+        s.seed = 7;
+        const QByteArray clean = withOwnThumbnail(testutil::make(s), 256);
+        const qsizetype start = scanStart(clean), len = clean.size() - start;
+        QByteArray damaged = clean;
+        QVector<holes::Hole> hs;
+        for (int n = 0; n < 6; ++n)
+            hs.append({start + len * (15 + 12 * n) / 100, 6144});
+        hs.append({start + len * 90 / 100, 512});
+        for (const auto &h : hs)
+            std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        for (const bool preview : {false, true}) {
+            const holes::Result r = holes::repair(damaged, hs, true, preview);
+            QVERIFY2(r.ok(), qPrintable(r.error));
+            QCOMPARE(r.log.filter(QStringLiteral("embedded preview")).isEmpty(), !preview);
+            QString err;
+            const auto v = holes::compare(r, clean, &err);
+            QVERIFY2(v, qPrintable(err));
+            QVERIFY2(v->acMismatches == 0, qPrintable(r.log.join(QLatin1Char('\n'))));
+        }
+    }
+
+    // The lost MCUs filled from the thumbnail come closer to the original
+    // than interpolating between the rows around them.
+    void knownHolePreviewFill()
+    {
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.seed = 3;
+        const QByteArray clean = withOwnThumbnail(testutil::make(s), 256);
+        const qsizetype start = scanStart(clean), len = clean.size() - start;
+        QByteArray damaged = clean;
+        const QVector<holes::Hole> hs{{start + len / 3, 8192}, {start + len * 2 / 3, 8192}};
+        for (const auto &h : hs)
+            std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        double err[2];
+        for (const bool preview : {false, true}) {
+            const holes::Result r = holes::repair(damaged, hs, true, preview);
+            QVERIFY2(r.ok(), qPrintable(r.error));
+            QString e;
+            const auto v = holes::compare(r, clean, &e);
+            QVERIFY2(v, qPrintable(e));
+            err[preview] = v->fillError;
+        }
+        QVERIFY2(err[1] < err[0], qPrintable(QStringLiteral("fill error %1 with the preview, %2 without").arg(err[1]).arg(err[0])));
+    }
+
+    // A hole on a segment's marker breaks the header's chain; its own tables
+    // after the hole still serve.
+    void knownHoleBreakingHeaderChain()
+    {
+        Spec s;
+        s.width = 512;
+        s.height = 384;
+        const QByteArray plain = testutil::make(s);
+        const auto app = [](char marker) {
+            QByteArray a("\xFF", 1);
+            a.append(marker).append(char(0x23)).append(char(0x2A)); // 9002: 9000 bytes of payload
+            return a.append(QByteArray(9000, 'x'));
+        };
+        const QByteArray clean = plain.left(2) + app(char(0xE1)) + app(char(0xE2)) + plain.mid(2);
+        const qsizetype start = scanStart(clean), len = clean.size() - start;
+        QByteArray damaged = clean;
+        const QVector<holes::Hole> hs{{8192, 4096}, {start + len / 2, 512}}; // the first spans APP1's end
+        for (const auto &h : hs)
+            std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result r = holes::repair(damaged, hs);
+        QVERIFY2(r.ok(), qPrintable(r.error));
+        QCOMPARE(r.outcomes.size(), 1);
+        QCOMPARE(r.outcomes.first().offset, hs[1].offset);
+        QVERIFY(r.log.first().contains(QLatin1String("rebuilt")));
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QCOMPARE(v->acMismatches, 0);
+    }
+
+    // A hole from the first data byte on: what a donor header leaves when the
+    // damage ran into the data. Nothing before it to start from or fit to.
+    void knownHoleAtDataStart_data()
+    {
+        QTest::addColumn<int>("restartInterval");
+        QTest::addRow("no markers") << 0;
+        QTest::addRow("one row") << 64;
+    }
+    void knownHoleAtDataStart()
+    {
+        QFETCH(int, restartInterval);
+        Spec s;
+        s.width = 1024;
+        s.height = 768;
+        s.quality = 92;
+        s.restartInterval = restartInterval;
+        const QByteArray clean = testutil::make(s);
+        const holes::Hole h{scanStart(clean), 2048};
+        QByteArray damaged = clean;
+        std::memset(damaged.data() + h.offset, 0, size_t(h.length));
+        const holes::Result r = holes::repair(damaged, {h});
+        QVERIFY2(r.ok(), qPrintable(r.error + QLatin1Char('\n') + r.log.join(QLatin1Char('\n'))));
+        QCOMPARE(r.outcomes.first().lostAt, 0);
+        QString err;
+        const auto v = holes::compare(r, clean, &err);
+        QVERIFY2(v, qPrintable(err));
+        QVERIFY2(v->acMismatches == 0, qPrintable(r.log.join(QLatin1Char('\n'))));
     }
 
     // With restart markers every row, a hole inside one interval is pinned by

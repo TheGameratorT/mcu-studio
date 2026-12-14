@@ -5,11 +5,15 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QHash>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 
 #include <algorithm>
+#include <climits>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -17,6 +21,7 @@
 #include "DctEdge.h"
 #include "JpegRepair.h"
 #include "JpegStructure.h"
+#include "ReferenceFill.h"
 
 namespace holes {
 namespace {
@@ -32,6 +37,10 @@ constexpr int kBeam = 4;            // counts per hole scored jointly with the n
 // garbage. Upgrade when a start rule tells junk from data (bead claude-nqh.3).
 constexpr int kLeadDrop = 12;       // MCUs at each segment's start treated as lost: see dropLead
 constexpr double kLowMargin = 1.5;  // estimated counts with a smaller margin are flagged
+constexpr double kWrapColor = 64;  // sample levels of colour-jump mismatch that double the wrap cue: see wrapEvidence
+constexpr int kMaxRefineMoves = 50;  // run shifts the second pass makes at most
+constexpr int kMaxRefineRun = 30;    // holes one run shift may span
+constexpr double kRefineGain = 0.8;  // a run shift must lower its cost below this share
 constexpr qsizetype kMergeGap = 512; // bytes between holes below which they are one
 
 double median(QVector<double> v)
@@ -194,6 +203,12 @@ struct Layout {
     QVector<int> src;   // final position -> cut-stream MCU, -1 lost (or not placed yet)
     QVector<int> seg;   // final position -> segment, -1 lost
     QVector<std::array<int, 4>> delta; // per segment: DC offset per component, quantized
+    // With an embedded preview: per final position its mean Y, Cb, Cr, and per
+    // cut-stream MCU the same from its DC terms (up to the segment's offset);
+    // empty without one. pvBias: what the first segment, the one placed
+    // without an offset, reads above the preview.
+    QVector<std::array<float, 3>> pv, lv;
+    std::array<double, 3> pvBias{0, 0, 0};
 
     QVector<double> edge(int cutMcu, int c, dctedge::Edge e) const { return edgeRow(cf, info, q, cutMcu, c, e); }
     // The nearest placed MCU above final position `pos`, -1 if none.
@@ -224,13 +239,195 @@ double meanAbsDiff(const QVector<double> &a, const QVector<double> &b)
     return a.isEmpty() ? 0 : s / a.size();
 }
 
+// How far a segment of `len` cut-stream MCUs from `ct`, placed with its first
+// MCU at final position `at`, differs from the preview in mean level: per
+// component the mean absolute difference, its median (the segment's unknown
+// DC offset) taken out, summed. It sees rows, which the edge cues do not.
+// -1 without a preview or with too few MCUs inside the picture.
+double previewCost(const Layout &L, int at, int ct, int len)
+{
+    if (L.pv.isEmpty() || len <= kLeadDrop)
+        return -1;
+    const int nc = std::min(L.info.numComponents, 3), step = std::max(1, (len - kLeadDrop) / 256);
+    double cost = 0;
+    for (int c = 0; c < nc; ++c) {
+        QVector<double> d;
+        for (int t = kLeadDrop; t < len; t += step)
+            if (at + t >= 0 && at + t < L.pv.size() && L.pv[at + t][0] >= 0)
+                d.append(L.lv[ct + t][c] - L.pv[at + t][c]);
+        if (d.size() < 32)
+            return -1;
+        const double m = median(d);
+        double sum = 0;
+        for (double x : std::as_const(d))
+            sum += std::abs(x - m);
+        cost += sum / d.size();
+    }
+    return cost;
+}
+
 struct Choice {
     int missing = -1;
     double margin = 0;     // runner-up score over the best
     QVector<double> score; // per candidate count, lower is better
     QVector<int> best;     // candidate counts, best first
+    QVector<double> col;   // per column class: the edge cues' factor, lower is better
+    double pvMed = -1;     // the preview cue's median over the plausible counts, -1 without
     QString why;
 };
+
+// The wrap seam, per column class c (the segment placed at final pos + c):
+// the pair of the segment's MCUs that would straddle the picture's right
+// edge. Where that is the true row end, the pair often meets with a hard edge
+// none of its neighbours have, and the colour jump across it is the jump from
+// the picture's right edge to its left in the placed rows nearby (each side
+// corrected by its segment's DC offset; the segment's own unknown offset
+// cancels in the jump). Lower is better, -1 where no pair is past the
+// segment's lead. Unlike the level cue it does not lean on the row above
+// being placed right, and unlike the row break it needs no full row. Rows of
+// segment `self` (the one scored, once placed) are no reference.
+QVector<double> wrapEvidence(const Layout &L, int pos, int ct, int len, int self = -1)
+{
+    const int W = L.W, nc = std::min(L.info.numComponents, 3);
+    QVector<double> out(W, -1);
+    if (len < kLeadDrop + 2)
+        return out;
+    // Per pair (t, t+1) of the segment: seam strength and per-component jump.
+    QVector<double> seam(len, -1);
+    QVector<std::array<double, 3>> jump(len);
+    const auto mean = [](const QVector<double> &v) {
+        return v.isEmpty() ? 0.0 : std::accumulate(v.begin(), v.end(), 0.0) / v.size();
+    };
+    for (int t = kLeadDrop; t + 1 < len; ++t) {
+        seam[t] = 0;
+        for (int j = 0; j < nc; ++j) {
+            const QVector<double> r = L.edge(ct + t, j, dctedge::Right), l = L.edge(ct + t + 1, j, dctedge::Left);
+            seam[t] += meanAbsDiff(r, l);
+            jump[t][j] = mean(r) - mean(l);
+        }
+    }
+    // The right-edge-to-left-edge jump of placed rows near final row r, from
+    // the stream-adjacent pairs (r', W-1) | (r'+1, 0).
+    const auto level = [&](int p, int j, dctedge::Edge e) {
+        return mean(L.edge(L.src[p], j, e)) + L.delta[L.seg[p]][j] * (L.q[j * 64] / 8.0);
+    };
+    const int rows = L.src.size() / W;
+    const auto reference = [&](int r, std::array<double, 3> *ref) {
+        int n = 0;
+        std::array<double, 3> sum{0, 0, 0};
+        for (int d = 1; d <= 6 && n < 3; ++d)
+            for (const int rr : {r - d, r + d}) {
+                const int a = rr * W + W - 1, b = (rr + 1) * W;
+                if (rr < 0 || rr + 1 >= rows || n >= 3 || L.src[a] < 0 || L.src[b] < 0 || L.seg[a] < 0 || L.seg[b] < 0
+                    || L.seg[a] == self || L.seg[b] == self)
+                    continue;
+                for (int j = 0; j < nc; ++j)
+                    sum[j] += level(a, j, dctedge::Right) - level(b, j, dctedge::Left);
+                ++n;
+            }
+        for (int j = 0; j < nc; ++j)
+            (*ref)[j] = n ? sum[j] / n : 0;
+        return n > 0;
+    };
+    for (int c = 0; c < W; ++c) {
+        double sum = 0;
+        int n = 0;
+        for (int t = ((W - 1 - (pos + c)) % W + W) % W; t + 1 < len; t += W) {
+            if (seam[t] < 0)
+                continue;
+            QVector<double> around;
+            for (int o = -3; o <= 3; ++o)
+                if (o && t + o >= 0 && t + o < len && seam[t + o] >= 0)
+                    around.append(seam[t + o]);
+            const double typical = around.size() >= 2 ? median(around) : seam[t];
+            // A hard edge counts only as far as its colours match the
+            // picture's edges: object edges are everywhere, and a true row
+            // end need not be one.
+            const double contrast = std::clamp(seam[t] / std::max(1e-9, typical), 1.0, 4.0);
+            double f = 1;
+            std::array<double, 3> ref;
+            if (reference((pos + c + t) / W, &ref)) {
+                double d = 0;
+                for (int j = 0; j < nc; ++j)
+                    d += std::abs(jump[t][j] - ref[j]);
+                f = (1 + d / kWrapColor) / (1 + (contrast - 1) * std::exp(-d / kWrapColor));
+            }
+            sum += f;
+            ++n;
+        }
+        if (n)
+            out[c] = sum / n;
+    }
+    return out;
+}
+
+// The bits cue: each of M MCUs lost from final position `pos` costs about
+// what the MCUs above and below it in its column cost (below: the segment of
+// `len` cut-stream MCUs from `ct` placed after them); how far their sum is
+// from the `cutBits` the hole held, as a fraction. One MCU on each side says
+// little about rows that change (a line of text, an object's edge): each
+// side is the mean of the 3x2 MCUs around it. Built once for counts up to
+// `maxM`, so trying every count stays linear in each.
+// shortcut: neighbours past the picture's left or right edge come from the
+// other side, rare enough to leave.
+struct BitModel {
+    const Layout &L;
+    int pos, ct, len;
+    qint64 cutBits;
+    QVector<double> up;  // per lost position: mean bits of the rows above
+    QVector<int> upAt;   // per lost position: the nearest placed row above, -1 none
+    QVector<double> down; // per segment MCU t < W: mean bits around it, in its first two rows
+    BitModel(const Layout &l, int pos_, int ct_, int len_, qint64 cutBits_, int maxM)
+        : L(l), pos(pos_), ct(ct_), len(len_), cutBits(cutBits_), up(maxM), upAt(maxM, -1), down(std::min(len_, l.W))
+    {
+        const int total = int(L.src.size());
+        for (int i = 0; i < maxM; ++i) {
+            const int p = pos + i;
+            upAt[i] = L.above(p);
+            if (upAt[i] < 0)
+                continue;
+            double sum = 0;
+            int n = 0;
+            for (int d = -1; d <= 1; ++d) {
+                if (p + d < 0 || p + d >= total)
+                    continue;
+                for (int a = L.above(p + d), r = 0; a >= 0 && r < 2; a = L.above(a), ++r)
+                    sum += L.bits(L.src[a]), ++n;
+            }
+            up[i] = n ? sum / n : 0;
+        }
+        for (int t = 0; t < down.size(); ++t) {
+            double sum = 0;
+            int n = 0;
+            for (int r = 0; r < 2; ++r)
+                for (int d = -1; d <= 1; ++d)
+                    if (const int u = t + d + r * L.W; u >= 0 && u < len)
+                        sum += L.bits(ct + u), ++n;
+            down[t] = n ? sum / n : 0;
+        }
+    }
+    double error(int M) const
+    {
+        const int W = L.W;
+        double pred = 0;
+        for (int p = pos; p < pos + M; ++p) {
+            const int a = upAt[p - pos];
+            int b = p + W;
+            while (b < pos + M)
+                b += W;
+            const int t = b - (pos + M);
+            const bool ha = a >= 0, hb = t < down.size();
+            const double va = ha ? up[p - pos] : 0, vb = hb ? down[t] : 0;
+            pred += ha && hb ? (va * (b - p) + vb * (p - a)) / double(b - a) : ha ? va : hb ? vb : 0.0;
+        }
+        return std::abs(pred / double(std::max<qint64>(1, cutBits)) - 1);
+    }
+};
+
+double bitError(const Layout &L, int pos, int ct, int len, qint64 cutBits, int M)
+{
+    return BitModel(L, pos, ct, len, cutBits, M).error(M);
+}
 
 // How many MCUs went missing before a segment of `len` cut-stream MCUs from
 // `ct`, given the lost run starts at final position `pos`, the cut held
@@ -292,36 +489,35 @@ Choice chooseMissing(const Layout &L, int pos, int ct, int len, qint64 cutBits, 
                 breakAt[c] = med / std::max(1e-9, prof[t]);
         }
     }
-    // Bits, per candidate count.
-    const auto bitsAt = [&](int p, int M) {
-        const int a = L.above(p);
-        int b = p + W;
-        while (b < pos + M)
-            b += W;
-        const bool ha = a >= 0, hb = b - (pos + M) < len;
-        const double va = ha ? L.bits(L.src[a]) : 0, vb = hb ? L.bits(ct + b - (pos + M)) : 0;
-        if (ha && hb)
-            return (va * (b - p) + vb * (p - a)) / double(b - a);
-        return ha ? va : hb ? vb : 0.0;
-    };
-    QVector<double> lv, bk;
+    const QVector<double> wrapAt = wrapEvidence(L, pos, ct, len);
+    QVector<double> lv, bk, wr;
     for (int c = 0; c < W; ++c) {
         if (level[c] >= 0)
             lv.append(level[c]);
         if (breakAt[c] >= 0)
             bk.append(breakAt[c]);
+        if (wrapAt[c] >= 0)
+            wr.append(wrapAt[c]);
     }
-    const double lvMed = std::max(1e-9, median(lv)), bkMed = std::max(1e-9, median(bk));
+    const double lvMed = std::max(1e-9, median(lv)), bkMed = std::max(1e-9, median(bk)),
+                 wrMed = std::max(1e-9, median(wr));
+    out.col.resize(W);
+    for (int c = 0; c < W; ++c)
+        out.col[c] = (level[c] >= 0 ? level[c] / lvMed : 1) * (breakAt[c] >= 0 ? breakAt[c] / bkMed : 1)
+            * (wrapAt[c] >= 0 ? wrapAt[c] / wrMed : 1);
+    const BitModel bits(L, pos, ct, len, cutBits, maxM);
+    QVector<double> bitErr(maxM + 1), pv(maxM + 1, -1);
+    QVector<double> pvs;
+    for (int M = 0; M <= maxM; ++M)
+        // The preview only where the bits make a count plausible: it is the
+        // costly cue, and the bits rule out the rest anyway.
+        if ((bitErr[M] = bits.error(M)) < 0.5 && (pv[M] = previewCost(L, pos + M, ct, len)) >= 0)
+            pvs.append(pv[M]);
+    if (!pvs.isEmpty())
+        out.pvMed = std::max(1e-9, median(pvs));
     QVector<QPair<double, int>> score;
-    for (int M = 0; M <= maxM; ++M) {
-        double pred = 0;
-        for (int p = pos; p < pos + M; ++p)
-            pred += bitsAt(p, M);
-        const double bitErr = std::abs(pred / double(std::max<qint64>(1, cutBits)) - 1);
-        const int c = M % W;
-        const double col = (level[c] >= 0 ? level[c] / lvMed : 1) * (breakAt[c] >= 0 ? breakAt[c] / bkMed : 1);
-        score.append({col * (1 + 20 * bitErr), M});
-    }
+    for (int M = 0; M <= maxM; ++M)
+        score.append({out.col[M % W] * (1 + 20 * bitErr[M]) * (pv[M] >= 0 ? pv[M] / out.pvMed : 1), M});
     out.score.resize(maxM + 1);
     for (const auto &sc : score)
         out.score[sc.second] = sc.first;
@@ -363,54 +559,260 @@ void fitDc(Layout &L, int s, int start, int len)
 {
     for (int c = 0; c < L.info.numComponents && c < 4; ++c) {
         const double step = L.q[c * 64] / 8.0; // sample levels per DC unit
-        const int h = L.info.vSamp[c] * 8;      // the component's samples per MCU, vertically
-        QVector<double> d, flat;
-        for (int t = 0; t < std::min(len, L.W); ++t) {
-            const int p = start + t;
-            if (L.src[p] < 0)
-                continue;
-            const int a = L.above(p);
-            if (a < 0 || L.seg[a] < 0 || L.seg[a] == s)
-                continue;
-            const QVector<double> ut = L.edge(L.src[p], c, dctedge::Top), ub = L.edge(L.src[p], c, dctedge::Bottom);
-            const QVector<double> at = L.edge(L.src[a], c, dctedge::Top), ab = L.edge(L.src[a], c, dctedge::Bottom);
-            const double shift = L.delta[L.seg[a]][c] * step;
-            // From the row above's last sample line to ours; slopes say little
-            // beyond a couple of rows, so the extrapolation stops there.
-            const double dist = std::min(double((p - a) / L.W - 1) * h + 1, 2.0 * h + 1);
-            for (int x = 0; x < ut.size(); ++x) {
-                const double slope = ((ab[x] - at[x]) + (ub[x] - ut[x])) / (2.0 * (h - 1));
-                d.append(ut[x] - (ab[x] + shift + slope * dist));
-                flat.append(ut[x] - (ab[x] + shift));
+        // With a preview, its levels: absolute, so no error is carried down
+        // from segment to segment the way the edge fit carries it.
+        QVector<double> fromPv;
+        if (c < 3 && !L.pv.isEmpty())
+            for (int t = kLeadDrop; t < len; t += std::max(1, (len - kLeadDrop) / 512))
+                if (L.src[start + t] >= 0 && L.pv[start + t][0] >= 0)
+                    fromPv.append(L.pv[start + t][c] + L.pvBias[c] - L.lv[L.src[start + t]][c]);
+        if (fromPv.size() >= 64)
+            L.delta[s][c] = int(std::lround(median(fromPv) / step));
+        else {
+            const int h = L.info.vSamp[c] * 8;      // the component's samples per MCU, vertically
+            QVector<double> d, flat;
+            for (int t = 0; t < std::min(len, L.W); ++t) {
+                const int p = start + t;
+                if (L.src[p] < 0)
+                    continue;
+                const int a = L.above(p);
+                if (a < 0 || L.seg[a] < 0 || L.seg[a] == s)
+                    continue;
+                const QVector<double> ut = L.edge(L.src[p], c, dctedge::Top), ub = L.edge(L.src[p], c, dctedge::Bottom);
+                const QVector<double> at = L.edge(L.src[a], c, dctedge::Top), ab = L.edge(L.src[a], c, dctedge::Bottom);
+                const double shift = L.delta[L.seg[a]][c] * step;
+                // From the row above's last sample line to ours; slopes say little
+                // beyond a couple of rows, so the extrapolation stops there.
+                const double dist = std::min(double((p - a) / L.W - 1) * h + 1, 2.0 * h + 1);
+                for (int x = 0; x < ut.size(); ++x) {
+                    const double slope = ((ab[x] - at[x]) + (ub[x] - ut[x])) / (2.0 * (h - 1));
+                    d.append(ut[x] - (ab[x] + shift + slope * dist));
+                    flat.append(ut[x] - (ab[x] + shift));
+                }
             }
-        }
-        // The same from the row below, where one is placed: our bottom line
-        // against its top line.
-        for (int t = std::max(0, len - L.W); t < len; ++t) {
-            const int p = start + t;
-            if (L.src[p] < 0)
-                continue;
-            const int b = L.below(p);
-            if (b < 0 || L.seg[b] < 0 || L.seg[b] == s)
-                continue;
-            const QVector<double> ut = L.edge(L.src[p], c, dctedge::Top), ub = L.edge(L.src[p], c, dctedge::Bottom);
-            const QVector<double> bt = L.edge(L.src[b], c, dctedge::Top), bb = L.edge(L.src[b], c, dctedge::Bottom);
-            const double shift = L.delta[L.seg[b]][c] * step;
-            const double dist = std::min(double((b - p) / L.W - 1) * h + 1, 2.0 * h + 1);
-            for (int x = 0; x < ub.size(); ++x) {
-                const double slope = ((bb[x] - bt[x]) + (ub[x] - ut[x])) / (2.0 * (h - 1));
-                d.append(ub[x] - (bt[x] + shift - slope * dist));
-                flat.append(ub[x] - (bt[x] + shift));
+            // The same from the row below, where one is placed: our bottom line
+            // against its top line.
+            for (int t = std::max(0, len - L.W); t < len; ++t) {
+                const int p = start + t;
+                if (L.src[p] < 0)
+                    continue;
+                const int b = L.below(p);
+                if (b < 0 || L.seg[b] < 0 || L.seg[b] == s)
+                    continue;
+                const QVector<double> ut = L.edge(L.src[p], c, dctedge::Top), ub = L.edge(L.src[p], c, dctedge::Bottom);
+                const QVector<double> bt = L.edge(L.src[b], c, dctedge::Top), bb = L.edge(L.src[b], c, dctedge::Bottom);
+                const double shift = L.delta[L.seg[b]][c] * step;
+                const double dist = std::min(double((b - p) / L.W - 1) * h + 1, 2.0 * h + 1);
+                for (int x = 0; x < ub.size(); ++x) {
+                    const double slope = ((bb[x] - bt[x]) + (ub[x] - ut[x])) / (2.0 * (h - 1));
+                    d.append(ub[x] - (bt[x] + shift - slope * dist));
+                    flat.append(ub[x] - (bt[x] + shift));
+                }
             }
+            // An object edge in the rows next to the gap makes a slope that does
+            // not continue across it: where the two fits disagree widely, the
+            // plain level match is the safer one.
+            double off = median(d);
+            if (std::abs(off - median(flat)) > kMaxSlopeShift)
+                off = median(flat);
+            L.delta[s][c] = d.isEmpty() ? 0 : -int(std::lround(off / step));
         }
-        // An object edge in the rows next to the gap makes a slope that does
-        // not continue across it: where the two fits disagree widely, the
-        // plain level match is the safer one.
-        double off = median(d);
-        if (std::abs(off - median(flat)) > kMaxSlopeShift)
-            off = median(flat);
-        L.delta[s][c] = d.isEmpty() ? 0 : -int(std::lround(off / step));
+        // No offset may take a DC past what 8-bit samples allow (a segment
+        // placed wrong can fit a huge one): the encoder refuses such a file.
+        int off0 = 0, lo = INT_MAX, hi = INT_MIN;
+        for (int k = 0; k < c; ++k)
+            off0 += L.info.hSamp[k] * L.info.vSamp[k];
+        // Over the MCUs it keeps: the lead dropped as lost is junk, filled
+        // over, and one wild DC there would pull the whole segment.
+        for (int t = 0; t < len; ++t)
+            if (L.src[start + t] >= 0)
+                for (int b = 0; b < L.info.hSamp[c] * L.info.vSamp[c]; ++b) {
+                    const int dc = L.cf.mcu(L.src[start + t])[qsizetype(off0 + b) * 64];
+                    lo = std::min(lo, dc), hi = std::max(hi, dc);
+                }
+        const int q0 = std::max(1, int(L.q[c * 64]));
+        if (lo <= hi)
+            L.delta[s][c] = std::clamp(L.delta[s][c], std::min(-1024 / q0 - lo, 1016 / q0 - hi),
+                                       1016 / q0 - hi);
     }
+}
+
+// The preview's mean Y, Cb, Cr over each MCU of the picture, from 4x4
+// bilinear samples; the preview shows `region` of the frame (in its pixels),
+// and an MCU it does not cover gets Y -1. Kept apart from the alignment the
+// reference fill does: that scales the preview to the full picture, and only
+// means are wanted here.
+// shortcut: assumes three components are YCbCr (Adobe RGB JPEGs are rare);
+// upgrade if one turns up.
+QVector<std::array<float, 3>> previewGrid(const QImage &img, QRectF region, const jr::Info &info)
+{
+    const double sx = img.width() / region.width(), sy = img.height() / region.height();
+    const auto px = [&](double x, double y, int ch) {
+        x = std::clamp(x - 0.5, 0.0, img.width() - 1.0), y = std::clamp(y - 0.5, 0.0, img.height() - 1.0);
+        const int x0 = int(x), y0 = int(y), x1 = std::min(x0 + 1, img.width() - 1), y1 = std::min(y0 + 1, img.height() - 1);
+        const double fx = x - x0, fy = y - y0;
+        const auto at = [&](int xx, int yy) { return double(img.constScanLine(yy)[xx * 3 + ch]); };
+        return (at(x0, y0) * (1 - fx) + at(x1, y0) * fx) * (1 - fy) + (at(x0, y1) * (1 - fx) + at(x1, y1) * fx) * fy;
+    };
+    QVector<std::array<float, 3>> out(info.mcuCount(), {-1, 0, 0});
+    for (int m = 0; m < out.size(); ++m) {
+        const int mx = m % info.mcusX, my = m / info.mcusX;
+        const QRectF mcu(mx * info.mcuWidth, my * info.mcuHeight, info.mcuWidth, info.mcuHeight);
+        if (!region.contains(mcu.intersected(QRectF(0, 0, info.width, info.height))))
+            continue;
+        double rgb[3] = {0, 0, 0};
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i) {
+                const double x = (std::min(mcu.x() + (i + 0.5) / 4 * mcu.width(), info.width - 0.5) - region.x()) * sx;
+                const double y = (std::min(mcu.y() + (j + 0.5) / 4 * mcu.height(), info.height - 0.5) - region.y()) * sy;
+                for (int ch = 0; ch < 3; ++ch)
+                    rgb[ch] += px(x, y, ch) / 16;
+            }
+        const double r = rgb[0], g = rgb[1], b = rgb[2];
+        out[m] = {float(0.299 * r + 0.587 * g + 0.114 * b), float(128 - 0.168736 * r - 0.331264 * g + 0.5 * b),
+                  float(128 + 0.5 * r - 0.418688 * g - 0.081312 * b)};
+    }
+    return out;
+}
+
+struct Preview {
+    QImage image;  // RGB888
+    QRectF region; // the part of the frame it shows, in the frame's pixels
+    bool isNull() const { return image.isNull(); }
+};
+
+// The largest embedded JPEG (Exif thumbnail, maker-note preview, MPF image)
+// that no hole touches. One of another shape than the frame is either padded
+// with black bars (cropped off) or shows the frame's middle (phones cut a
+// 16:9 photo down to a 4:3 thumbnail). Whether it really shows this picture
+// is for the caller to check.
+Preview findPreview(const QByteArray &jpeg, const QVector<Hole> &holes, int width, int height)
+{
+    Preview best;
+    if (width <= 0 || height <= 0)
+        return best;
+    const double aspect = double(width) / height;
+    for (const jpegfile::Embedded &e : jpegfile::embeddedJpegs(jpeg)) {
+        if (e.width <= 0 || e.height <= 0 || qint64(e.width) * e.height <= qint64(best.image.width()) * best.image.height()
+            || std::any_of(holes.begin(), holes.end(), [&](const Hole &h) {
+                   return h.offset < e.offset + e.length && e.offset < h.offset + h.length;
+               }))
+            continue;
+        QImage img = QImage::fromData(jpeg.mid(e.offset, e.length), "JPEG").convertToFormat(QImage::Format_RGB888);
+        if (img.isNull())
+            continue;
+        QRectF region(0, 0, width, height);
+        const double own = double(img.width()) / img.height();
+        if (std::abs(own - aspect) > 0.02 * aspect) {
+            const bool tall = own < aspect;
+            const int w = tall ? img.width() : int(std::lround(img.height() * aspect));
+            const int h = tall ? int(std::lround(img.width() / aspect)) : img.height();
+            const QRect content((img.width() - w) / 2, (img.height() - h) / 2, w, h);
+            // Every pixel outside the content (trimmed by 2 for the JPEG
+            // ringing at the seam) near black: bars.
+            bool bars = true;
+            for (int y = 0; y < img.height() && bars; ++y)
+                for (int x = 0; x < img.width() && bars; ++x)
+                    if (!content.adjusted(-2, -2, 2, 2).contains(x, y)) {
+                        const uchar *q = img.constScanLine(y) + 3 * x;
+                        bars = q[0] < 24 && q[1] < 24 && q[2] < 24;
+                    }
+            if (bars)
+                img = img.copy(content);
+            else if (tall) // the middle of the frame, its full height
+                region = QRectF((width - height * own) / 2, 0, height * own, height);
+            else
+                region = QRectF(0, (height - width / own) / 2, width, width / own);
+        }
+        best = {img, region};
+    }
+    return best;
+}
+
+// Whether the header defines every quantization and Huffman table its frame
+// and scan header use. The repair itself never needs them, but the file it
+// writes does (and libjpeg-turbo silently substitutes standard Huffman tables).
+bool tablesComplete(const QByteArray &jpeg, const jpegfile::Structure &s)
+{
+    const auto *d = reinterpret_cast<const quint8 *>(jpeg.constData());
+    QSet<int> dqt, dht; // slot; class << 4 | slot
+    const jpegfile::Segment *sof = nullptr, *sos = nullptr;
+    for (const jpegfile::Segment &g : s.segments) {
+        const quint8 *p = d + g.dataOffset, *end = p + g.dataLength;
+        if (g.marker == 0xDB)
+            for (; p < end; p += 1 + ((*p >> 4) ? 128 : 64))
+                dqt.insert(*p & 15);
+        else if (g.marker == 0xC4)
+            for (; p + 17 <= end; p += 17 + std::accumulate(p + 1, p + 17, 0))
+                dht.insert(*p);
+        else if (g.offset == s.frameOffset)
+            sof = &g;
+        else if (g.marker == 0xDA && !sos)
+            sos = &g;
+    }
+    if (!sof || !sos || sof->dataLength < 6 || sos->dataLength < 1)
+        return false;
+    const quint8 *f = d + sof->dataOffset, *c = d + sos->dataOffset;
+    for (int i = 0; i < f[5] && 6 + 3 * i + 2 < sof->dataLength; ++i)
+        if (!dqt.contains(f[6 + 3 * i + 2]))
+            return false;
+    for (int i = 0; i < c[0] && 1 + 2 * i + 1 < sos->dataLength; ++i) {
+        const quint8 t = c[1 + 2 * i + 1];
+        if (!dht.contains(t >> 4) || !dht.contains(0x10 | (t & 15)))
+            return false;
+    }
+    return true;
+}
+
+// Where the header's own segments resume when its chain breaks in a hole (a
+// marker or length field lost): a marker after the hole from which the walk
+// reaches a frame and a scan header. -1 when the chain is intact, breaks
+// outside the holes, or nothing after the hole leads to a scan.
+qsizetype resumeHeader(const QByteArray &jpeg, const QVector<Hole> &holes)
+{
+    const auto holeAt = [&](qsizetype a, qsizetype b) -> const Hole * {
+        for (const Hole &h : holes)
+            if (h.offset < b && a < h.offset + h.length)
+                return &h;
+        return nullptr;
+    };
+    const auto *d = reinterpret_cast<const quint8 *>(jpeg.constData());
+    const qsizetype n = jpeg.size();
+    if (n < 4 || d[0] != 0xFF || d[1] != 0xD8)
+        return -1;
+    qsizetype i = 2;
+    const Hole *broke = nullptr;
+    while (i + 4 <= n) {
+        if ((broke = holeAt(i, i + 4)))
+            break;
+        if (d[i] != 0xFF)
+            return -1;
+        const quint8 m = d[i + 1];
+        if (m == 0xFF) {
+            ++i;
+            continue;
+        }
+        if (m == 0xDA)
+            return -1;
+        i += 2 + ((d[i + 2] << 8) | d[i + 3]);
+    }
+    if (!broke)
+        return -1;
+    qsizetype from = broke->offset + broke->length;
+    while (const Hole *h = holeAt(from, from + 1))
+        from = h->offset + h->length;
+    for (qsizetype j = from; j + 1 < n && j < from + 65536; ++j) {
+        const quint8 m = d[j + 1];
+        if (d[j] != 0xFF || holeAt(j, j + 4)
+            || !(m == 0xDB || m == 0xC4 || m == 0xC0 || m == 0xC1 || m == 0xDD || (m & 0xF0) == 0xE0 || m == 0xFE))
+            continue;
+        const QByteArray rebuilt = QByteArray("\xFF\xD8", 2) + jpeg.mid(j);
+        const jpegfile::Structure s = jpegfile::walk(rebuilt);
+        // An Exif thumbnail has the same chain, and ends in its EOI soon.
+        if (s.frameOffset >= 0 && !s.scans.isEmpty() && (s.imageEnd < 0 || s.imageEnd > rebuilt.size() / 2))
+            return j;
+    }
+    return -1;
 }
 
 } // namespace
@@ -519,12 +921,50 @@ Split splitSwallowed(const QByteArray &jpeg, const QVector<bitstream::HolePlan> 
     return out;
 }
 
-Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill)
+namespace {
+// Where the preview is looked for: the file as given, before a rebuilt
+// header drops the Exif that holds it. Empty bytes: no preview wanted.
+struct PreviewSource {
+    QByteArray bytes;
+    QVector<Hole> holes;
+};
+
+Result repairImpl(const QByteArray &jpeg, QVector<Hole> holes, bool fill, const PreviewSource &pvSrc)
 {
+    // A hole broke the header's segment chain, but its own tables survive
+    // after it: repair the file rebuilt from there, which drops only what lay
+    // before (Exif, mostly).
+    if (const qsizetype at = resumeHeader(jpeg, holes); at > 0) {
+        const qsizetype cut = at - 2;
+        QVector<Hole> shifted;
+        for (const Hole &h : holes)
+            if (h.offset >= at) // none straddles: the resume point lies outside every hole
+                shifted.append({h.offset - cut, h.length});
+        const QByteArray rebuilt = QByteArray("\xFF\xD8", 2) + jpeg.mid(at);
+        if (!tablesComplete(rebuilt, jpegfile::walk(rebuilt))) {
+            Result r;
+            r.error = tr("A hole broke the header's segment chain and took tables with it (the header resumes at "
+                         "byte %1 without them): needs a donor header.")
+                          .arg(at);
+            return r;
+        }
+        Result r = repairImpl(rebuilt, shifted, fill, pvSrc);
+        for (Outcome &o : r.outcomes)
+            o.offset += cut;
+        r.log.prepend(tr("a hole broke the header's segment chain: rebuilt it from its own marker at byte %1, "
+                         "dropping %2 bytes of header (offsets below are in the rebuilt file)")
+                          .arg(at)
+                          .arg(cut));
+        return r;
+    }
     Result res;
     const jpegfile::Structure s = jpegfile::walk(jpeg);
     if (s.scans.isEmpty()) {
-        res.error = tr("No scan found.");
+        // The walk stopped where the last segment it read ends.
+        const qsizetype stop = s.segments.isEmpty() ? 2 : s.segments.last().offset + s.segments.last().length;
+        res.error = std::none_of(holes.begin(), holes.end(), [&](const Hole &h) { return h.offset <= stop + 4; })
+            ? tr("No scan found.")
+            : tr("No scan header found: a hole took the header with it, needs a donor header.");
         return res;
     }
     const auto info0 = jr::probe(jpeg, &res.error);
@@ -536,6 +976,23 @@ Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill)
     }
     const qsizetype dataStart = s.scans.first().dataStart;
     std::sort(holes.begin(), holes.end(), [](const Hole &a, const Hole &b) { return a.offset < b.offset; });
+    // A hole inside an APPn or COM payload (Exif, its thumbnail, MPF) costs
+    // the picture nothing: the walk got past it on the intact length field.
+    for (int i = holes.size() - 1; i >= 0; --i) {
+        const Hole &h = holes[i];
+        const bool harmless = h.offset < dataStart
+            && std::any_of(s.segments.begin(), s.segments.end(), [&](const jpegfile::Segment &g) {
+                   const bool app = (g.marker & 0xF0) == 0xE0 || g.marker == 0xFE;
+                   return app && g.dataOffset >= 0 && h.offset >= g.dataOffset
+                       && h.offset + h.length <= g.offset + g.length;
+               });
+        if (harmless) {
+            res.log << tr("hole at byte %1 (+%2) lies in a metadata segment of the header: nothing to repair")
+                           .arg(h.offset)
+                           .arg(h.length);
+            holes.remove(i);
+        }
+    }
     for (const Hole &h : holes)
         if (h.offset < dataStart) {
             res.error = tr("A hole at byte %1 lies in the header (picture data starts at %2): needs a donor header.")
@@ -735,9 +1192,12 @@ Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill)
 
     // Phase B, MCUs: lay the segments out top down.
     Layout L{*cf, cf->info(), cf->quantTables(), cutMap, info0->mcusX, QVector<int>(total, -1),
-             QVector<int>(total, -1), QVector<std::array<int, 4>>(plans.size() + 1, {0, 0, 0, 0})};
+             QVector<int>(total, -1), QVector<std::array<int, 4>>(plans.size() + 1, {0, 0, 0, 0}), {}, {}, {0, 0, 0}};
     const int k = plans.size();
     QVector<int> segStart(k + 1), segLen(k + 1), segCut(k + 1), lostAt(k), lost(k);
+    QVector<QVector<int>> bestOf(k); // per estimated hole: its counts, best first
+    QVector<QVector<double>> colOf(k); // per estimated hole: its edge cues per column class
+    QVector<double> pvMedOf(k, -1);    // per estimated hole: its preview cue's median, -1 without
     if (R > 0) {
         // Restart markers pin every interval: a hole alone in its interval
         // has its tail end where the interval does, and nothing else moves.
@@ -773,6 +1233,65 @@ Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill)
         for (int x = 0; x < segLen[0]; ++x)
             L.src[x] = x, L.seg[x] = 0;
     }
+    bool pvUnverified = false;
+    Preview preview = pvSrc.bytes.isEmpty() ? Preview{} : findPreview(pvSrc.bytes, pvSrc.holes, info0->width, info0->height);
+    if (!preview.isNull()) {
+        L.pv = previewGrid(preview.image, preview.region, L.info);
+        L.lv.resize(int(L.cf.info().mcuCount()));
+        for (int m = 0; m < L.lv.size(); ++m)
+            for (int c = 0, off = 0; c < std::min(L.info.numComponents, 3); off += L.info.hSamp[c] * L.info.vSamp[c], ++c) {
+                double sum = 0;
+                for (int b = 0; b < L.info.hSamp[c] * L.info.vSamp[c]; ++b)
+                    sum += L.cf.mcu(m)[qsizetype(off + b) * 64];
+                L.lv[m][c] = float(sum / (L.info.hSamp[c] * L.info.vSamp[c]) * L.q[c * 64] / 8.0 + 128);
+            }
+        // Checked on what is placed already, without an offset: it has to
+        // show this picture (luma correlating), and its tone may sit a
+        // little off the picture's.
+        QVector<int> at;
+        for (int x = 0; x < total; ++x)
+            if (L.src[x] >= 0 && L.pv[x][0] >= 0)
+                at.append(x);
+        if (at.size() > 4096)
+            for (int i = 0, step = int(at.size()) / 4096; i < 4096; ++i)
+                at[i] = at[i * step];
+        at.resize(std::min<qsizetype>(at.size(), 4096));
+        QVector<double> ly, py;
+        for (const int x : std::as_const(at))
+            ly.append(L.lv[L.src[x]][0]), py.append(L.pv[x][0]);
+        double corr = 1;
+        pvUnverified = ly.size() < 64; // checked after the first pass instead
+        if (!pvUnverified) {
+            const double ma = std::accumulate(ly.begin(), ly.end(), 0.0) / ly.size(),
+                         mb = std::accumulate(py.begin(), py.end(), 0.0) / py.size();
+            double sab = 0, saa = 0, sbb = 0;
+            for (int i = 0; i < ly.size(); ++i)
+                sab += (ly[i] - ma) * (py[i] - mb), saa += (ly[i] - ma) * (ly[i] - ma), sbb += (py[i] - mb) * (py[i] - mb);
+            corr = sab / std::max(1e-9, std::sqrt(saa * sbb));
+        }
+        if (corr < 0.8) {
+            res.log << tr("an embedded preview (%1x%2) does not match the picture's intact part (correlation %3): not used")
+                           .arg(preview.image.width())
+                           .arg(preview.image.height())
+                           .arg(corr, 0, 'f', 2);
+            L.pv.clear(), L.lv.clear();
+            preview = {};
+        } else {
+            for (int c = 0; c < std::min(L.info.numComponents, 3); ++c) {
+                QVector<double> d;
+                for (const int x : std::as_const(at))
+                    d.append(L.lv[L.src[x]][c] - L.pv[x][c]);
+                L.pvBias[c] = d.size() >= 64 ? median(d) : 0;
+            }
+            res.log << tr("using the embedded preview (%1x%2, correlation %3) to place and color the segments%4")
+                           .arg(preview.image.width())
+                           .arg(preview.image.height())
+                           .arg(pvUnverified ? tr("to be checked") : QString::number(corr, 'f', 2))
+                           .arg(preview.region == QRectF(0, 0, info0->width, info0->height)
+                                    ? tr(" and to fill")
+                                    : tr(" (it shows only the frame's middle)"));
+        }
+    }
     // Segment i+1 (the data after hole i) at final position from + M.
     const auto place = [&](Layout &l, int i, int from, int M) {
         for (int t = 0; t < segLen[i + 1]; ++t)
@@ -796,6 +1315,9 @@ Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill)
                 after += segLen[j + 1];
             const int forced = groupEnd - pos - len - after; // what is left if no later hole lost anything
             const Choice est = len > 0 ? chooseMissing(L, pos, ct, len, p.cutBits, forced) : Choice{};
+            bestOf[i] = est.best;
+            colOf[i] = est.col;
+            pvMedOf[i] = est.pvMed;
             int M = forced;
             if (i < gLast[i]) {
                 if (est.missing < 0) {
@@ -883,6 +1405,361 @@ Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill)
                        .arg(L.delta[i + 1][2])
                        .arg(p.candidates);
     }
+    // Lays the holes a..b of a group out again from final position `start`
+    // (the group ending at `end`) with the counts in lost[].
+    const auto relayout = [&](int a, int b, int start, int end) {
+        for (int x = start; x < end; ++x)
+            L.src[x] = -1, L.seg[x] = -1;
+        int p = start;
+        for (int i = a; i <= b; ++i) {
+            lostAt[i] = p, segStart[i + 1] = p + lost[i];
+            place(L, i, p, lost[i]);
+            p += lost[i] + segLen[i + 1];
+        }
+    };
+    // Rows, over every hole of a group at once. The edge cues see a count's
+    // column only, the bits its rows, and the bits are a fifth off on a loss
+    // of a few rows: a hole that took a row too many leaves a later one short,
+    // where the MCU count forces a wrong column. So keep each hole's best
+    // columns and choose the rows of all of them together, the counts summing
+    // to the group's loss exactly, minimizing the product of the first pass's
+    // scores. Each count is scored where the first pass put its lost run:
+    // shifting the rows above by whole rows barely changes its cues.
+    QVector<int> joined(k, 0);
+    for (int a = 0; a < k; ++a) {
+        if (R > 0 ? gFirst[a] != a || gFirst[a] == gLast[a] : a > 0)
+            continue;
+        const int b = R > 0 ? gLast[a] : k - 1;
+        const int start = R > 0 ? plans[a].m0 : segLen[0], end = R > 0 ? plans[a].segmentEnd : total;
+        int budget = end - start;
+        for (int i = a; i <= b; ++i)
+            budget -= segLen[i + 1];
+        const int W = L.W;
+        const auto colAt = [&](int i, int M) { return colOf[i].isEmpty() ? 1.0 : std::max(1e-9, colOf[i][M % W]); };
+        // Per hole, from the last: the layout with its lost run and all after it empty.
+        QVector<QVector<QPair<int, double>>> cand(b - a + 1);
+        Layout Lt = L, Lb = L;
+        QHash<int, double> lastCost;
+        for (int i = b; i >= a; --i) {
+            for (int x = lostAt[i]; x < end; ++x)
+                Lt.src[x] = -1, Lt.seg[x] = -1;
+            const auto cost = [&, i](const Layout &l, int M) {
+                return std::log(colAt(i, M))
+                    + std::log(1 + 20 * bitError(l, lostAt[i], segCut[i + 1], segLen[i + 1], plans[i].cutBits, M));
+            };
+            if (i == b) {
+                Lb.src = Lt.src, Lb.seg = Lt.seg;
+                continue;
+            }
+            QVector<int> classes;
+            for (int c = 0; c < W; ++c)
+                classes.append(c);
+            std::partial_sort(classes.begin(), classes.begin() + std::min(3, W), classes.end(),
+                              [&](int x, int y) { return colAt(i, x) < colAt(i, y); });
+            classes.resize(std::min(3, W));
+            // Another column only for a hole starved of MCUs (its bits say it
+            // lost far more, the count left forced a column on it), and only
+            // one the edges prefer: elsewhere the first pass weighed the
+            // columns against the next hole's cues too, which this does not.
+            const double own = colAt(i, lost[i]);
+            const bool starved = bitError(Lt, lostAt[i], segCut[i + 1], segLen[i + 1], plans[i].cutBits, lost[i]) > 0.5;
+            classes.removeIf([&](int c) { return (!starved && L.pv.isEmpty()) || colAt(i, c) >= own; });
+            classes.append(lost[i] % W);
+            for (const int c : std::as_const(classes))
+                for (int r = lost[i] / W - 3; r <= lost[i] / W + 3; ++r)
+                    if (const int M = c + r * W; M >= 0 && M <= budget)
+                        cand[i - a].append({M, cost(Lt, M)});
+        }
+        const auto costLast = [&](int M) {
+            auto it = lastCost.find(M);
+            if (it == lastCost.end())
+                it = lastCost.insert(M, std::log(colAt(b, M))
+                                            + std::log(1 + 20 * bitError(Lb, lostAt[b], segCut[b + 1], segLen[b + 1],
+                                                                         plans[b].cutBits, M)));
+            return *it;
+        };
+        // The preview sees where a segment lands, and with the counts before
+        // it summing to `used`, segment i+1 starts at start + used + the
+        // segments before it.
+        QVector<int> prefix(b - a + 1, 0);
+        for (int i = a + 1; i <= b; ++i)
+            prefix[i - a] = prefix[i - a - 1] + segLen[i];
+        QHash<qint64, double> pvCache;
+        const auto pvTerm = [&](int i, int used) {
+            if (pvMedOf[i] <= 0)
+                return 0.0;
+            const qint64 key = (qint64(i) << 32) | quint32(used);
+            auto it = pvCache.find(key);
+            if (it == pvCache.end()) {
+                const double c = previewCost(L, start + used + prefix[i - a], segCut[i + 1], segLen[i + 1]);
+                it = pvCache.insert(key, c >= 0 ? std::log(std::max(1e-9, c) / pvMedOf[i]) : 0.0);
+            }
+            return *it;
+        };
+        // Stage by stage: MCUs used so far -> best cost, and the count that got there.
+        QVector<QHash<int, QPair<double, int>>> stage(b - a + 1);
+        stage[0].insert(0, {0.0, 0});
+        for (int i = a; i < b; ++i) {
+            QHash<int, QPair<double, int>> &next = stage[i - a + 1];
+            for (auto it = stage[i - a].cbegin(); it != stage[i - a].cend(); ++it)
+                for (const auto &[M, c] : std::as_const(cand[i - a])) {
+                    const int used = it.key() + M;
+                    if (used > budget)
+                        continue;
+                    const double v = it.value().first + c + pvTerm(i, used);
+                    auto n = next.find(used);
+                    if (n == next.end())
+                        next.insert(used, {v, M});
+                    else if (v < n->first)
+                        *n = {v, M};
+                }
+            if (next.size() > 5000) {
+                QVector<double> v;
+                for (const auto &e : std::as_const(next))
+                    v.append(e.first);
+                std::nth_element(v.begin(), v.begin() + 5000, v.end());
+                const double cut = v[5000];
+                next.removeIf([cut](const auto &e) { return e.value().first >= cut; });
+            }
+        }
+        int bestUsed = -1;
+        double bestCost = 0;
+        for (auto it = stage[b - a].cbegin(); it != stage[b - a].cend(); ++it) {
+            const double v = it.value().first + costLast(budget - it.key());
+            if (bestUsed < 0 || v < bestCost)
+                bestUsed = it.key(), bestCost = v;
+        }
+        double nowCost = costLast(lost[b]);
+        for (int i = a, used = 0; i < b; ++i) {
+            used += lost[i];
+            nowCost += pvTerm(i, used);
+            Layout Li = L;
+            for (int x = lostAt[i]; x < end; ++x)
+                Li.src[x] = -1, Li.seg[x] = -1;
+            nowCost += std::log(colAt(i, lost[i]))
+                + std::log(1 + 20 * bitError(Li, lostAt[i], segCut[i + 1], segLen[i + 1], plans[i].cutBits, lost[i]));
+        }
+        if (bestUsed < 0 || std::exp(bestCost - nowCost) >= kRefineGain)
+            continue;
+        QVector<int> counts(b - a + 1);
+        counts[b - a] = budget - bestUsed;
+        for (int i = b - 1, used = bestUsed; i >= a; --i) {
+            counts[i - a] = stage[i - a + 1].value(used).second;
+            used -= counts[i - a];
+        }
+        for (int i = a; i <= b; ++i)
+            if (counts[i - a] != lost[i]) {
+                res.log << tr("rows: hole %1 lost %2 MCUs, not %3 (cost ratio over the group %4)")
+                               .arg(i)
+                               .arg(counts[i - a])
+                               .arg(lost[i])
+                               .arg(std::exp(bestCost - nowCost), 0, 'f', 2);
+                lost[i] = counts[i - a], joined[i] = 1;
+            }
+        relayout(a, b, start, end);
+        for (int i = a; i <= b; ++i) {
+            fitDc(L, i + 1, segStart[i + 1], segLen[i + 1]);
+            res.outcomes[i].lostAt = lostAt[i];
+            res.outcomes[i].lost = lost[i];
+            if (joined[i])
+                res.outcomes[i].how = QStringLiteral("joint");
+        }
+    }
+    // A preview the first segment was too short to check: against every
+    // segment placed now, each at its offset. One that does not show this
+    // picture has placed them by nonsense, so the repair starts over without.
+    if (pvUnverified) {
+        QVector<double> ly, py;
+        for (int x = 0; x < total; x += std::max(1, total / 8192))
+            if (L.src[x] >= 0 && L.seg[x] >= 0 && L.pv[x][0] >= 0)
+                ly.append(L.lv[L.src[x]][0] + L.delta[L.seg[x]][0] * (L.q[0] / 8.0)), py.append(L.pv[x][0]);
+        double corr = 0;
+        if (ly.size() >= 64) {
+            const double ma = std::accumulate(ly.begin(), ly.end(), 0.0) / ly.size(),
+                         mb = std::accumulate(py.begin(), py.end(), 0.0) / py.size();
+            double sab = 0, saa = 0, sbb = 0;
+            for (int i = 0; i < ly.size(); ++i)
+                sab += (ly[i] - ma) * (py[i] - mb), saa += (ly[i] - ma) * (ly[i] - ma), sbb += (py[i] - mb) * (py[i] - mb);
+            corr = sab / std::max(1e-9, std::sqrt(saa * sbb));
+        }
+        if (corr < 0.8) {
+            Result r = repairImpl(jpeg, holes, fill, {});
+            r.log.prepend(tr("the embedded preview does not match the picture (correlation %1 after placing): "
+                             "repaired without it")
+                              .arg(corr, 0, 'f', 2));
+            return r;
+        }
+        res.log << tr("the embedded preview matches the placed picture (correlation %1)").arg(corr, 0, 'f', 2);
+    }
+    // Second pass, with every segment placed: shift runs of segments sideways.
+    // Each estimate above saw only the rows above its segment, so one placed
+    // a few MCUs off drags the next ones along, which align to it. Moving the
+    // segments after holes i..j-1 together by kk (hole i loses kk more, hole j
+    // kk fewer, nothing else moves) changes only the seams at the block's
+    // first and last rows: scored against the rows above and, what the first
+    // pass could not see, the rows below, with the wrap and bits cues.
+    {
+        const int nCut = int(L.cf.info().mcuCount());
+        std::vector<QVector<double>> edges(size_t(2 * nCut));
+        const auto lumaEdge = [&](int mcu, bool bottom) -> const QVector<double> & {
+            QVector<double> &e = edges[size_t(2 * mcu + (bottom ? 1 : 0))];
+            if (e.isEmpty())
+                e = L.edge(mcu, 0, bottom ? dctedge::Bottom : dctedge::Top);
+            return e;
+        };
+        const int W = L.W;
+        const auto segEnd = [&](int s) { return segStart[s] + segLen[s]; };
+        // Seam cost across the block's top (or bottom) row when the block
+        // [oS, oE) moves by kk: mean absolute luma step to the nearest placed
+        // row outside it, the median step per pair of segments taken out
+        // (their DC offsets differ). {cost, samples}. Pairs of segments with
+        // fewer than 6 MCUs side by side are left out.
+        const auto window = [&](int oS, int oE, int kk, bool top) -> QPair<double, int> {
+            const int nS = oS + kk, nE = oE + kk;
+            const auto srcAt = [&](int p) { return p >= nS && p < nE ? L.src[p - kk] : p >= oS && p < oE ? -1 : L.src[p]; };
+            const auto segAt = [&](int p) { return p >= nS && p < nE ? L.seg[p - kk] : p >= oS && p < oE ? -1 : L.seg[p]; };
+            QHash<qint64, QVector<double>> diffs;
+            const int from = top ? nS : std::max(nS, nE - W), to = top ? std::min(nE, nS + W) : nE;
+            for (int p = from; p < to; ++p) {
+                const int sp = srcAt(p);
+                if (sp < 0)
+                    continue;
+                int q = top ? p - W : p + W;
+                for (int n = 0; q >= 0 && q < total && srcAt(q) < 0 && n < 8; ++n)
+                    q += top ? -W : W;
+                if (q < 0 || q >= total || srcAt(q) < 0)
+                    continue;
+                const QVector<double> &e1 = lumaEdge(sp, !top), &e2 = lumaEdge(srcAt(q), top);
+                QVector<double> &v = diffs[(qint64(segAt(q)) << 32) | quint32(segAt(p))];
+                for (int x = 0; x < e1.size(); ++x)
+                    v.append(e1[x] - e2[x]);
+            }
+            double sum = 0;
+            int n = 0;
+            for (const QVector<double> &v : std::as_const(diffs)) {
+                // A median over a few MCUs fits them: too few say nothing.
+                if (v.size() < 6 * 8 * L.info.hSamp[0])
+                    continue;
+                const double m = median(v);
+                for (double d : v)
+                    sum += std::abs(d - m);
+                n += v.size();
+            }
+            return {n ? sum / n : 0, n};
+        };
+        for (int a = 0; a < k; ++a) {
+            if (R > 0 ? gFirst[a] != a || gFirst[a] == gLast[a] : a > 0)
+                continue;
+            const int b = R > 0 ? gLast[a] : k - 1;
+            const int start = R > 0 ? plans[a].m0 : segLen[0], end = R > 0 ? plans[a].segmentEnd : total;
+            QVector<int> moved(k, 0);
+            // Two moves can each look better than the other's state (their
+            // costs are measured from where each starts): no state twice,
+            // except straight back, where the stronger of the two moves wins.
+            QSet<QVector<int>> seen{lost.mid(a, b - a + 1)};
+            QVector<int> prev;
+            double prevRatio = 1;
+            for (int round = 0; round < kMaxRefineMoves; ++round) {
+                // Per segment: the wrap cue per shift, relative to where it is.
+                QVector<QVector<double>> wrapRel(k + 1);
+                for (int s = a + 1; s <= b; ++s) {
+                    const QVector<double> w = wrapEvidence(L, segStart[s], segCut[s], segLen[s], s);
+                    wrapRel[s] = QVector<double>(W, 1.0);
+                    if (w[0] > 0)
+                        for (int c = 0; c < W; ++c)
+                            if (w[c] >= 0)
+                                wrapRel[s][c] = std::clamp(w[c] / w[0], 0.5, 2.0);
+                }
+                const auto bitsFactor = [&](int i, int pos, int M) {
+                    return 1 + 20 * bitError(L, pos, segCut[i + 1], segLen[i + 1], plans[i].cutBits, M);
+                };
+                double best = kRefineGain;
+                int bi = -1, bj = -1, bk = 0;
+                for (int i = a; i < b; ++i) {
+                    // Its own best counts, each give or take two (a count is often
+                    // ranked a step off, the lead it drops being junk).
+                    QVector<int> shifts;
+                    for (int c = 0; c < std::min<qsizetype>(8, bestOf[i].size()); ++c)
+                        for (int d = -2; d <= 2; ++d)
+                            if (const int kk = bestOf[i][c] + d - lost[i]; kk && !shifts.contains(kk))
+                                shifts.append(kk);
+                    for (const int kk : {-2, -1, 1, 2})
+                        if (!shifts.contains(kk))
+                            shifts.append(kk);
+                    for (const int kk : shifts) {
+                        // Columns only: rows are the joint pass's, which the
+                        // seams here cannot judge.
+                        if (lost[i] + kk < 0 || std::abs(kk) >= W)
+                            continue;
+                        const QPair<double, int> top0 = window(segStart[i + 1], segEnd(i + 1), 0, true);
+                        double wrap = 1;
+                        for (int j = i + 1; j <= b && j - i <= kMaxRefineRun; ++j) {
+                            wrap *= wrapRel[j][((kk % W) + W) % W];
+                            // The preview, per segment moved: where it lands against where it is.
+                            if (const double p0 = previewCost(L, segStart[j], segCut[j], segLen[j]); p0 > 0) {
+                                const double p1 = previewCost(L, segStart[j] + kk, segCut[j], segLen[j]);
+                                if (p1 >= 0)
+                                    wrap *= std::clamp(p1 / p0, 0.5, 2.0);
+                            }
+                            if (lost[j] - kk < 0)
+                                continue;
+                            QVector<int> state = lost.mid(a, b - a + 1);
+                            state[i - a] += kk, state[j - a] -= kk;
+                            if (seen.contains(state) && state != prev)
+                                continue;
+                            const int oS = segStart[i + 1], oE = segEnd(j);
+                            const QPair<double, int> t0 = oE - oS >= W ? top0 : window(oS, oE, 0, true);
+                            const QPair<double, int> t1 = window(oS, oE, kk, true);
+                            const QPair<double, int> b0 = window(oS, oE, 0, false), b1 = window(oS, oE, kk, false);
+                            double old = 0, now = 0;
+                            if (t0.second >= 32 && t1.second >= 32)
+                                old += t0.first, now += t1.first;
+                            if (b0.second >= 32 && b1.second >= 32)
+                                old += b0.first, now += b1.first;
+                            if (old <= 0)
+                                continue;
+                            // Bits only guard: the first pass weighed them already, and
+                            // against seams that move by a tenth they would decide alone.
+                            if (bitsFactor(i, lostAt[i], lost[i] + kk) > 1.5 * bitsFactor(i, lostAt[i], lost[i])
+                                || bitsFactor(j, lostAt[j] + kk, lost[j] - kk) > 1.5 * bitsFactor(j, lostAt[j], lost[j]))
+                                continue;
+                            const double ratio = now / old * wrap;
+                            if (ratio < best)
+                                best = ratio, bi = i, bj = j, bk = kk;
+                        }
+                    }
+                }
+                if (bi < 0)
+                    break;
+                QVector<int> next = lost.mid(a, b - a + 1);
+                next[bi - a] += bk, next[bj - a] -= bk;
+                const bool back = next == prev;
+                if (back && best >= prevRatio)
+                    break;
+                prev = lost.mid(a, b - a + 1), prevRatio = best;
+                lost[bi] += bk, lost[bj] -= bk;
+                seen.insert(next);
+                moved[bi] = moved[bj] = 1;
+                relayout(a, b, start, end);
+                res.log << tr("refined: the segments after holes %1..%2 moved by %3 MCUs (cost ratio %4)")
+                               .arg(bi)
+                               .arg(bj - 1)
+                               .arg(bk)
+                               .arg(best, 0, 'f', 2);
+                if (back)
+                    break;
+            }
+            if (!moved.contains(1))
+                continue;
+            for (int i = a; i <= b; ++i) {
+                fitDc(L, i + 1, segStart[i + 1], segLen[i + 1]);
+                res.outcomes[i].lostAt = lostAt[i];
+                res.outcomes[i].lost = lost[i];
+                if (moved[i])
+                    res.outcomes[i].how = QStringLiteral("refined");
+            }
+        }
+    }
     res.plans = plans;
     for (int i = 0; R > 0 && i < k; ++i)
         if (i == gFirst[i] && gFirst[i] != gLast[i]) {
@@ -949,6 +1826,40 @@ Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill)
             if (L.delta[i][c] != 0 && segLen[i] > 0)
                 ops.append(jr::Op::cdelta(c, L.delta[i][c],
                                           jr::Scope::runFrom(segStart[i] / X, segStart[i] % X, segLen[i])));
+    // An insert fills its lost run with copies of the n MCUs in front of it,
+    // raw: the previous segment's last ones, or an earlier lost run's copies.
+    // Each takes the offset of the segment it was copied from, or a DC chain
+    // that drifted far (it does at quality 100) stays out of range there.
+    const auto laidOut = [&](int i) { return R == 0 || gFirst[i] != gLast[i]; };
+    const auto copiedFrom = [&](int p) {
+        for (bool again = true; again;) {
+            again = false;
+            for (int j = 0; j < k; ++j)
+                if (laidOut(j) && p >= lostAt[j] && p < lostAt[j] + lost[j]) {
+                    p -= lost[j], again = true;
+                    break;
+                }
+        }
+        for (int i = 1; i <= k; ++i)
+            if (p >= segStart[i] && p < segStart[i] + segLen[i])
+                return i;
+        return 0;
+    };
+    for (int i = 0; i < k; ++i) {
+        if (!laidOut(i))
+            continue;
+        for (int t = 0; t < lost[i];) {
+            const int s = copiedFrom(lostAt[i] + t);
+            int n = 1;
+            while (t + n < lost[i] && copiedFrom(lostAt[i] + t + n) == s)
+                ++n;
+            for (int c = 0; c < info0->numComponents && c < 4; ++c)
+                if (s > 0 && L.delta[s][c] != 0)
+                    ops.append(jr::Op::cdelta(c, L.delta[s][c],
+                                              jr::Scope::runFrom((lostAt[i] + t) / X, (lostAt[i] + t) % X, n)));
+            t += n;
+        }
+    }
     res.lost = QByteArray(total, 0);
     int maskCount = 0;
     for (int x = 0; x < total; ++x)
@@ -965,7 +1876,15 @@ Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill)
         const auto info1 = jr::probe(res.jpeg, &res.error);
         if (!info1)
             return res;
-        auto op = fillOp(res.jpeg, *info1, res.lost, maskCount, &res.error);
+        std::optional<jr::Op> op;
+        const bool whole = !preview.isNull() && preview.region == QRectF(0, 0, info0->width, info0->height);
+        if (whole) {
+            const auto aligned = fill::align(preview.image, *info1, &res.error);
+            if (!aligned)
+                return res;
+            op = fill::build(res.jpeg, *info1, *aligned, res.lost, fill::planFor(res.lost, *info1), {0, 0}, &res.error);
+        } else
+            op = fillOp(res.jpeg, *info1, res.lost, maskCount, &res.error);
         if (!op)
             return res;
         auto stage2 = jr::apply(res.jpeg, {*op}, &res.error);
@@ -973,9 +1892,18 @@ Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill)
             return res;
         res.jpeg = *stage2;
         res.filledMcus = maskCount;
-        res.log << tr("filled %1 MCUs by interpolating between the rows above and below").arg(maskCount);
+        res.log << (!whole ? tr("filled %1 MCUs by interpolating between the rows above and below")
+                                     : tr("filled %1 MCUs from the embedded preview"))
+                       .arg(maskCount);
     }
     return res;
+}
+
+} // namespace
+
+Result repair(const QByteArray &jpeg, QVector<Hole> holes, bool fill, bool usePreview)
+{
+    return repairImpl(jpeg, holes, fill, usePreview ? PreviewSource{jpeg, holes} : PreviewSource{});
 }
 
 std::optional<Comparison> compare(const Result &repaired, const QByteArray &original, QString *error)
